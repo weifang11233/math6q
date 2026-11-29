@@ -2009,6 +2009,8 @@ VIEWS.quiz=function(){
   <div id="nextWrap" style="margin-top:12px;display:none"><button class="btn blue" style="width:100%" id="nextBtn">下一题 →</button></div>`;
   app.innerHTML=h;
   window._answered=false;
+  /* v1.3 做题流水：记录本题开始时间，用于计算用时 */
+  window._qStart=Date.now();
   /* v3.3.1：聚焦输入框并自动弹出键盘（手机上免点一次）；聚焦时显示键盘故障提示行 */
   (function(){
     var fi=document.getElementById('freeIn');
@@ -2623,6 +2625,15 @@ function finishAnswer(q,right,user,aiFeedback,optIdx){
     S.lit[QS.kid]=today();
   }
   save();
+  /* v1.3 做题流水同步：把本题作答写入本地队列（离线缓存），并尝试上传到 NAS */
+  logEnqueue({
+    bookId: BOOK_DEF?BOOK_DEF.id:'',
+    unit: q.unit, kp: q.kp,
+    q: q.q, userAns: user||'', stdAns: q.ans, correct: right,
+    timeMs: window._qStart?Math.max(1,Date.now()-window._qStart):0,
+    proc: (q.app&&!q.ops)?1:0,
+    mode: QS&&QS.mode?QS.mode:'unit'
+  });
   var fb=document.getElementById('fb');
   fb.className='fb '+(right?'ok':'no');
   fb.innerHTML=(right?'🎉 <b>答对了！</b> ':'💭 <b>再想想。</b>正确答案：<b>'+rich(q.ans)+'</b><br>')
@@ -2640,6 +2651,109 @@ function finishAnswer(q,right,user,aiFeedback,optIdx){
   var nw=document.getElementById('nextWrap');nw.style.display='block';
   document.getElementById('nextBtn').onclick=nextQ;
 }
+/* ═══════════════════════════════════════════════════════════
+   v1.3 做题流水日志同步（前端）
+   - LOG_DEVICE：持久设备指纹 + UA 解析设备名
+   - logEnqueue()：每条作答入本地队列（离线缓存，上限 500）
+   - logFlush()：批量上传 /api/logs/sync，成功即清，失败保留重试
+   - 触发：提交答案即时上传；启动/上线/每 30s 定时补传
+   - 去重：服务端按 uuid 幂等，重复上传自动跳过
+   ═══════════════════════════════════════════════════════════ */
+function deviceId(){
+  var did=lsGet('qd6_did');
+  if(!did){did='d'+Math.random().toString(36).slice(2,10)+Date.now().toString(36);lsSet('qd6_did',did)}
+  return did;
+}
+function deviceName(){
+  var ua=navigator.userAgent||'';
+  if(/iPhone/.test(ua))return 'iPhone';
+  if(/iPad/.test(ua))return 'iPad';
+  if(/Android/.test(ua))return 'Android';
+  if(/Windows/.test(ua))return 'Windows';
+  if(/Mac/.test(ua))return 'Mac';
+  return 'Device';
+}
+function uuidV4(){
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){
+    var r=Math.random()*16|0,v=c==='x'?r:(r&0x3|0x8);return v.toString(16);
+  });
+}
+function logQueue(){
+  var raw=lsGet('qd6_logq');
+  try{var q=JSON.parse(raw);if(Array.isArray(q))return q;}catch(e){}
+  return [];
+}
+function logSaveQueue(q){try{lsSet('qd6_logq',JSON.stringify(q.slice(-500)))}catch(e){}}
+function logEnqueue(rec){
+  try{
+    if(!rec||!rec.q)return;
+    var ua=navigator.userAgent||'';
+    var entry={
+      uuid:uuidV4(),
+      deviceId:deviceId(),
+      deviceName:deviceName(),
+      bookId:rec.bookId||'',
+      unit:rec.unit||'',kp:rec.kp||'',
+      q:String(rec.q||'').slice(0,300),
+      userAns:String(rec.userAns||'').slice(0,120),
+      stdAns:String(rec.stdAns||'').slice(0,120),
+      correct:!!rec.correct,
+      timeMs:Number(rec.timeMs)||0,
+      proc:!!rec.proc,mode:rec.mode||'unit',
+      submitTs:Date.now()
+    };
+    var q=logQueue();q.push(entry);logSaveQueue(q);
+    logFlush();
+  }catch(e){console.warn('logEnqueue',e)}
+}
+var _logFlushing=false;
+function logRev(){var v=lsGet('qd6_logrev');v=parseInt(v,10);return isNaN(v)?0:v;}
+function logSetRev(v){lsSet('qd6_logrev',String(parseInt(v,10)||0))}
+function logFlush(){
+  /* 未登录或云端不可用：保留队列等下次 */
+  if(!(CUR&&CLOUD.on&&CLOUD.token))return;
+  var q=logQueue();
+  if(!q.length||_logFlushing)return;
+  _logFlushing=true;
+  /* 只取前 100 条，分批传，避免单请求过大 */
+  var batch=q.slice(0,100);
+  fetch(cloudBase()+'/logs/sync',{method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+CLOUD.token.t},
+    body:JSON.stringify({logs:batch,rev:logRev()})})
+  .then(function(r){return r.json()})
+  .then(function(j){
+    if(j.ok&&typeof j.accepted==='number'){
+      /* 去掉已确认入库的前 batch.length 条，并记录最新 rev */
+      var remain=q.slice(batch.length);
+      logSaveQueue(remain);
+      if(typeof j.rev==='number')logSetRev(j.rev);
+    }else if(j&&j.err==='conflict'&&j.rev){
+      /* rev 冲突：以服务端为准，重新从服务端 rev 续传（本地队列保留，下次按新 rev 重试） */
+      logSetRev(j.rev);
+    }
+    _logFlushing=false;
+  })
+  .catch(function(){_logFlushing=false;/* 失败保留队列，等下次定时补传 */});
+}
+/* 定时补传：每 30 秒，处理离线期间的积压 */
+setInterval(function(){
+  try{
+    var q=logQueue();
+    if(q.length)logFlush();
+  }catch(e){}
+},30000);
+/* 启动/恢复可见时补传一次（防御式绑定，兼容 DOM stub 测试环境） */
+(function(){
+  var doFlush=function(){try{if((CUR&&CLOUD.on&&CLOUD.token)&&logQueue().length)logFlush()}catch(e){}};
+  try{
+    if(document.readyState!=='loading')setTimeout(doFlush,1500);
+    else if(document.addEventListener)document.addEventListener('DOMContentLoaded',function(){setTimeout(doFlush,1500)});
+  }catch(e){setTimeout(doFlush,1500)}
+  try{
+    var w=typeof window!=='undefined'?window:null;
+    if(w&&w.addEventListener){w.addEventListener('online',doFlush);w.addEventListener('focus',doFlush)}
+  }catch(e){}
+})();
 function nextQ(){
   QS.i++;
   if(QS.mode==='pass'&&QS.okStreak>=5&&S.lit[QS.kid]&&QS.i<QS.qs.length){QS.i=QS.qs.length}
