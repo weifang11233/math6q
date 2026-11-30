@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>数学乐园 · 青岛版六三制（1-6年级12册）</title>
-<meta name="app-version" content="v3.11.0-fourlv-1">
+<meta name="app-version" content="v3.13.0-photowrong-1">
 <style>
 :root{
   --bg:#F7F4EC; --card:#FFFFFF; --ink:#3A352B; --sub:#8A8474;
@@ -1128,11 +1128,13 @@ function renderAdminWrongTab(box,d){
         <span class="tag" style="background:${bkDef?bkDef.color:'#888'}">${bkDef?bkDef.name:w.book}</span>
         ${w.done?'<span class="tag" style="background:var(--green)">已清</span>':'<span class="tag" style="background:var(--red)">未清</span>'}
         ${w.proc?'<span class="tag" style="background:var(--blue)">应用题</span>':''}
+        ${w.source==='photo'?'<span class="tag" style="background:var(--blue)">📷 拍照录入</span>':''}
         <span class="muted" style="font-size:11.5px;margin-left:auto">${dtStr}${w.due?'｜到期 '+w.due:''}</span>
       </div>
       <b style="font-size:14px">${rich(w.q)}</b>
       <p class="muted" style="font-size:12.5px">孩子答：${rich(w.user)||'—'} ｜ 正确：${rich(w.ans)}</p>
       <p style="font-size:12.5px;color:var(--blue)">${rich(w.exp)}</p>
+      ${w.analysis?'<p class="muted" style="font-size:12px">❌ '+wrongEsc(w.analysis.wrongReason||'—')+' ｜ 📍 '+wrongEsc((w.analysis.knowledge||[]).join('、')||'—')+'</p>':''}
     </div>`;
   });
   h+='</div>';
@@ -2821,6 +2823,186 @@ function quizDone(){
   app.innerHTML=h;QS=null;
 }
 
+/* ===== v3.13 拍照上传错题：AI 识别 → 错因/答案/步骤/知识点 → 存错题本 → 变式题 =====
+   设计：图片仅在内存压缩后随 vision 请求发给 /ai/ 网关，不落 localStorage、不进云同步，
+   避免大 base64 撑爆存储；只把结构化识别结果写进 S.wrong（复用 save() 现有云端同步）。 */
+var WRONG_PHOTO_DATA=null, WRONG_ANALYSIS=null, WRONG_VARIANTS=[], WRONG_PHOTO_BUSY=false;
+function wrongEsc(s){
+  return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function wrongPhotoStatus(txt,color){
+  var el=document.getElementById('wrongPhotoStatus');
+  if(el){el.textContent=txt;el.style.color=color||'var(--sub)'}
+}
+function wrongPhotoRead(inp){
+  var f=inp&&inp.files&&inp.files[0];
+  if(!f)return;
+  if(!/^image\//.test(f.type)){wrongPhotoStatus('✕ 请选择图片文件（JPG / PNG / HEIC）','var(--red)');return}
+  if(f.size>15*1024*1024){wrongPhotoStatus('✕ 图片超过 15MB，请换一张或先压缩','var(--red)');return}
+  WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
+  var ar=document.getElementById('wrongPhotoResult'),vb=document.getElementById('wrongVariants'),sb=document.getElementById('wrongPhotoSaveBar');
+  if(ar)ar.innerHTML='';if(vb)vb.innerHTML='';if(sb)sb.innerHTML='';
+  wrongPhotoStatus('📷 正在读取照片…');
+  var rd=new FileReader();
+  rd.onerror=function(){wrongPhotoStatus('✕ 照片读取失败，请重试','var(--red)')};
+  rd.onload=function(){
+    wrongPhotoStatus('🖼 正在压缩图片…');
+    var img=new Image();
+    img.onerror=function(){
+      WRONG_PHOTO_DATA=rd.result;
+      wrongPhotoPreview();
+      wrongPhotoStatus('✓ 照片已就绪（原图模式），点「开始识别并分析」','var(--green)');
+    };
+    img.onload=function(){
+      try{
+        var max=1280,w=img.width||max,h=img.height||max;
+        if(w>max||h>max){var k=Math.min(max/w,max/h);w=Math.round(w*k);h=Math.round(h*k)}
+        var c=document.createElement('canvas');c.width=w;c.height=h;
+        c.getContext('2d').drawImage(img,0,0,w,h);
+        WRONG_PHOTO_DATA=c.toDataURL('image/jpeg',0.78);
+      }catch(e){WRONG_PHOTO_DATA=rd.result}
+      wrongPhotoPreview();
+      wrongPhotoStatus('✓ 照片已就绪（约 '+Math.round(WRONG_PHOTO_DATA.length/1365)+' KB），点「开始识别并分析」','var(--green)');
+    };
+    img.src=rd.result;
+  };
+  rd.readAsDataURL(f);
+}
+function wrongPhotoPreview(){
+  var pv=document.getElementById('wrongPhotoPrev');
+  if(pv&&WRONG_PHOTO_DATA){
+    pv.innerHTML='<img src="'+WRONG_PHOTO_DATA+'" style="max-width:100%;max-height:220px;border-radius:10px;border:1px solid var(--line)">';
+  }
+}
+function wrongPhotoReset(){
+  WRONG_PHOTO_DATA=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];WRONG_PHOTO_BUSY=false;
+  if(typeof VIEWS!=='undefined'&&VIEWS.wrong)VIEWS.wrong();
+}
+function analyzeWrongPhoto(){
+  if(!WRONG_PHOTO_DATA){wrongPhotoStatus('✕ 请先拍照或选择一张图片','var(--red)');return}
+  if(!hasPerm('ai')){wrongPhotoStatus('✕ 当前账号未授权 AI 功能，请联系管理员开通','var(--red)');return}
+  if(WRONG_PHOTO_BUSY)return;
+  WRONG_PHOTO_BUSY=true;
+  var btn=document.getElementById('wrongPhotoAnalyzeBtn');if(btn)btn.disabled=true;
+  wrongPhotoStatus('🤖 AI 正在识别题目并分析，约 10–20 秒…','var(--blue)');
+  var prompt='你是小学数学老师。请仔细观察照片中的题目，以及学生写在旁边的作答（如果有），完成识别与分析。\n'
+    +'要求：\n'
+    +'1. 准确转写题干文字；分数写成 a/b，不要用 LaTeX；\n'
+    +'2. 照片里若有学生作答，原样转写到 studentAns；没有就填空字符串；\n'
+    +'3. 独立解出正确答案，给出适合小学生看的分步解题步骤（2–5 步，每步一句话）；\n'
+    +'4. 若学生答案错误，分析最可能的错误原因（如「混淆了周长和面积」）；无学生作答则写「未提供学生作答」；\n'
+    +'5. 指出考查的知识点（1–3 个）；unit 填最贴近的教材单元名，认不出就填空字符串。\n'
+    +'只输出一行 JSON，不要解释、不要代码块：\n'
+    +'{"stem":"题干","options":["选项A","选项B","选项C"]或null,"studentAns":"学生答案或空","correctAns":"正确答案","wrongReason":"错误原因","steps":["步骤1","步骤2"],"knowledge":["知识点1"],"unit":"单元名或空"}';
+  var msgContent=[{type:'text',text:prompt},{type:'image_url',image_url:{url:WRONG_PHOTO_DATA}}];
+  return aiRequest({messages:[{role:'user',content:msgContent}],temperature:0,max_tokens:1400},
+    {vision:true,check:function(txt){
+      var m=String(txt).match(/\{[\s\S]*\}/);var o=m?JSON.parse(m[0]):null;
+      if(!o||!String(o.stem||'').trim()||!String(o.correctAns||'').trim())throw new Error('识别结果缺少题干或正确答案');
+    }},getAIcfg())
+  .then(function(txt){
+    var m=String(txt).match(/\{[\s\S]*\}/);var o=JSON.parse(m[0]);
+    WRONG_ANALYSIS={
+      stem:String(o.stem||'').trim(),
+      options:Array.isArray(o.options)&&o.options.length>=2?o.options.map(String):null,
+      studentAns:String(o.studentAns||'').trim(),
+      correctAns:String(o.correctAns||'').trim(),
+      wrongReason:String(o.wrongReason||'').trim(),
+      steps:Array.isArray(o.steps)?o.steps.map(String).slice(0,8):[],
+      knowledge:Array.isArray(o.knowledge)?o.knowledge.map(String).slice(0,5):[],
+      unit:String(o.unit||'').trim()
+    };
+    WRONG_PHOTO_BUSY=false;if(btn)btn.disabled=false;
+    wrongPhotoStatus('✓ 识别完成，请核对下方结果后保存','var(--green)');
+    renderWrongAnalysis();
+    generatePhotoVariants();
+  })
+  .catch(function(e){
+    WRONG_PHOTO_BUSY=false;if(btn)btn.disabled=false;
+    wrongPhotoStatus('✕ 识别失败：'+(e&&e.message||'未知错误')+'。请重试，或换一张更清晰、光线更好的照片','var(--red)');
+  });
+}
+function renderWrongAnalysis(){
+  var box=document.getElementById('wrongPhotoResult'),a=WRONG_ANALYSIS;
+  if(!box||!a)return;
+  var steps=(a.steps||[]).map(function(s,i){return '<li style="margin:3px 0">'+wrongEsc(s)+'</li>'}).join('');
+  box.innerHTML='<div style="border:1.5px solid var(--line);border-radius:12px;padding:12px;background:var(--greenL)">'
+    +'<h3 style="margin:0 0 6px;font-size:15.5px">✅ 识别结果（请核对）</h3>'
+    +'<p style="font-size:14.5px"><b>题干：</b>'+wrongEsc(a.stem)+'</p>'
+    +(a.studentAns?'<p style="font-size:13.5px;color:var(--sub)"><b>照片中的作答：</b>'+wrongEsc(a.studentAns)+'</p>':'')
+    +'<p style="font-size:14px;color:var(--blue)"><b>正确答案：</b>'+wrongEsc(a.correctAns)+'</p>'
+    +'<p style="font-size:13.5px"><b>❌ 错误原因：</b>'+wrongEsc(a.wrongReason||'—')+'</p>'
+    +'<div style="font-size:13.5px"><b>📝 解题步骤：</b><ol style="padding-left:20px">'+steps+'</ol></div>'
+    +'<p style="font-size:13.5px"><b>📍 相关知识点：</b>'+wrongEsc((a.knowledge||[]).join('、')||'—')+'</p></div>';
+  var sb=document.getElementById('wrongPhotoSaveBar');
+  if(sb)sb.innerHTML='<button class="btn" style="width:100%" onclick="savePhotoWrong()">💾 核对无误，保存到错题本</button>';
+}
+function matchWrongUnit(label){
+  var s=String(label||'').trim();
+  if(!s)return (UNITS[0]&&UNITS[0].id)||'';
+  for(var i=0;i<UNITS.length;i++){
+    var u=UNITS[i];
+    if(u.id===s||u.name===s)return u.id;
+    if(u.name&&(s.indexOf(u.name)>=0||u.name.indexOf(s)>=0))return u.id;
+  }
+  return (UNITS[0]&&UNITS[0].id)||'';
+}
+function savePhotoWrong(){
+  if(!WRONG_ANALYSIS){wrongPhotoStatus('✕ 还没有识别结果，请先识别','var(--red)');return}
+  var a=WRONG_ANALYSIS;
+  S.wrong.push({
+    q:a.stem,ops:a.options,ans:a.correctAns,
+    exp:(a.steps||[]).join('；')||a.wrongReason||'',
+    unit:matchWrongUnit(a.unit),unitLabel:String(a.unit||''),
+    kp:(a.knowledge||[]).join('、'),book:(BOOK_DEF&&BOOK_DEF.id)||'',
+    user:a.studentAns||'',ts:Date.now(),due:tomorrow(),done:false,source:'photo',
+    analysis:{wrongReason:a.wrongReason,steps:a.steps||[],knowledge:a.knowledge||[]},
+    variants:WRONG_VARIANTS.slice(0,3)
+  });
+  save();
+  WRONG_PHOTO_DATA=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
+  VIEWS.wrong();
+}
+function generatePhotoVariants(){
+  if(!WRONG_ANALYSIS)return;
+  var a=WRONG_ANALYSIS,vb=document.getElementById('wrongVariants');
+  if(vb)vb.innerHTML='<p class="muted">🔄 AI 正在生成同类变式题…</p>';
+  var prompt='你是小学数学老师。基于下面这道错题出 3 道同类变式题：\n'
+    +'- 换一个生活情境、换一组数字，考查的知识点和难度与原题相当\n'
+    +'- 原题是选择题就出 4 选项选择题；否则出填空题（答案是一个数或最简分数）\n'
+    +'- 每题附一句 20 字以内的简要解析\n'
+    +'只输出一行 JSON：{"questions":[{"stem":"题干","ops":["A","B","C"]或null,"ans":"答案","exp":"解析"}]}\n\n'
+    +'【原题】'+a.stem+'\n【正确答案】'+a.correctAns+'\n【解题步骤】'+(a.steps||[]).join('；')+'\n【知识点】'+(a.knowledge||[]).join('、');
+  return callLLMRaw(prompt,getAIcfg()).then(function(r){
+    var m=String((r&&r.text)||'').match(/\{[\s\S]*\}/),o=m?JSON.parse(m[0]):null;
+    WRONG_VARIANTS=(o&&Array.isArray(o.questions)?o.questions:[]).slice(0,3).map(function(x){
+      return {stem:String(x.stem||'').trim(),ops:Array.isArray(x.ops)&&x.ops.length>=2?x.ops.map(String):null,
+        ans:String(x.ans||'').trim(),exp:String(x.exp||'').trim()};
+    }).filter(function(x){return x.stem&&x.ans});
+    renderWrongVariants();
+  }).catch(function(){WRONG_VARIANTS=[];renderWrongVariants()});
+}
+function renderWrongVariants(){
+  var box=document.getElementById('wrongVariants');
+  if(!box)return;
+  if(!WRONG_VARIANTS.length){box.innerHTML='<p class="muted" style="color:var(--red)">✕ 变式题生成失败，保存错题后可用原有「举一反三」按钮重试。</p>';return}
+  var h='<div style="border:1.5px solid var(--line);border-radius:12px;padding:12px"><h3 style="font-size:15.5px;margin:0 0 6px">🔄 举一反三 · 同类变式题</h3>';
+  WRONG_VARIANTS.forEach(function(v,i){
+    h+='<div style="border-top:1px dashed var(--line);padding:8px 0"><b style="font-size:14px">'+(i+1)+'. '+wrongEsc(v.stem)+'</b>'
+      +'<p class="muted" style="font-size:12.5px">答案：'+wrongEsc(v.ans)+' ｜ '+wrongEsc(v.exp||'')+'</p></div>';
+  });
+  h+='<button class="btn blue" style="width:100%;margin-top:6px" onclick="practicePhotoVariants()">✏️ 开始练习这 '+WRONG_VARIANTS.length+' 道题</button></div>';
+  box.innerHTML=h;
+}
+function practicePhotoVariants(){
+  if(!WRONG_VARIANTS.length)return;
+  var a=WRONG_ANALYSIS||{},unit=matchWrongUnit(a.unit);
+  SIM_Q=WRONG_VARIANTS.map(function(x){return {q:x.stem,ops:x.ops,ans:x.ans,exp:x.exp,unit:unit,kp:(a.knowledge||[]).join('、'),source:'similar'}});
+  QS={qs:SIM_Q,i:0,mode:'gen',ok:0,title:'举一反三 · 同类变式题',log:[]};
+  SIM_Q=null;
+  go('quiz');
+}
+
 /* —— 错题本 —— */
 function dueWrongCount(){return S.wrong.filter(function(w){return !w.done&&w.due<=today()}).length}
 VIEWS.wrong=function(){
@@ -2828,6 +3010,23 @@ VIEWS.wrong=function(){
   var later=S.wrong.filter(function(w){return !w.done&&w.due>today()});
   var doneN=S.wrong.filter(function(w){return w.done}).length;
   var h=`<div class="topbar"><button class="backbtn" onclick="go('home')">‹ 首页</button><h1>📕 错题本</h1></div>`;
+  /* v3.13 拍照上传错题入口 */
+  h+=`<div class="card"><h2>📷 拍照上传错题</h2>
+    <p class="muted">拍下试卷或练习册上的错题（有你的手写答案更好），AI 会识别题目并分析错因、正确答案、解题步骤和相关知识点。核对无误后再存进错题本。</p>
+    <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+      <label class="btn orange" style="flex:1;text-align:center;cursor:pointer;min-width:130px">📸 拍照上传<input type="file" accept="image/*" capture="environment" id="wrongPhotoCam" style="display:none" onchange="wrongPhotoRead(this)"></label>
+      <label class="btn plain" style="flex:1;text-align:center;cursor:pointer;min-width:130px">🖼 选择图片<input type="file" accept="image/*" id="wrongPhotoFile" style="display:none" onchange="wrongPhotoRead(this)"></label>
+    </div>
+    <div id="wrongPhotoPrev" style="margin-top:10px"></div>
+    <div id="wrongPhotoStatus" style="font-size:13px;color:var(--sub);min-height:20px;margin-top:6px"></div>
+    <div style="display:flex;gap:10px;margin-top:8px">
+      <button class="btn" style="flex:1" id="wrongPhotoAnalyzeBtn" onclick="analyzeWrongPhoto()">🔍 开始识别并分析</button>
+      <button class="btn plain" style="flex:1" onclick="wrongPhotoReset()">清空重来</button>
+    </div>
+    <div id="wrongPhotoResult" style="margin-top:12px"></div>
+    <div id="wrongVariants" style="margin-top:8px"></div>
+    <div id="wrongPhotoSaveBar" style="margin-top:10px"></div>
+  </div>`;
   h+=`<div class="card"><h2>🕐 今天到期 ${due.length} 道</h2>`;
   if(due.length===0)h+='<p class="muted">没有到期的错题。隔日重考的安排：今天错的题，明天才会来提醒你——隔一天再考，记得才牢。</p>';
   else h+=`<p class="muted">先不看答案自己想，再对照解析。</p>
@@ -2837,13 +3036,13 @@ VIEWS.wrong=function(){
   if(!S.wrong.length)h+='<p class="muted">空空如也，一个错题都没有！</p>';
   S.wrong.slice().reverse().slice(0,30).forEach(function(w){
     var wi=S.wrong.indexOf(w);
-    h+=`<div class="kp" style="opacity:${w.done?0.5:1}"><b style="font-size:14.5px">${rich(w.q)}</b>
+    h+=`<div class="kp" style="opacity:${w.done?0.5:1}"><b style="font-size:14.5px">${rich(w.q)}${w.source==='photo'?' <span class="badge" style="background:var(--blueL);color:var(--blue)">📷 拍照录入</span>':''}</b>
       <p class="muted">你的答案：${rich(w.user)||'—'} ｜ 正确：${rich(w.ans)} ${w.done?'｜ ✅ 已重考通过':''}</p>
       <p style="font-size:13.5px;color:var(--blue)">${rich(w.exp)}</p>
       <button class="btn plain" style="width:100%;margin-top:8px;padding:9px;font-size:13.5px" onclick="similarFromWrong(${wi})">🔄 举一反三（AI 出 5 道同类题）</button>
       <div id="simMsg_${wi}" style="min-height:16px;font-size:12.5px;color:var(--sub);margin-top:4px"></div></div>`;
   });
-  h+=`</div><div class="card"><p class="muted">已重考通过 ${doneN} 道。错题重考通过后会标记 ✅（原理：今天错 → 明天到期 → 重考做对划掉）。</p><p class="muted" style="font-size:12px;margin-top:4px">🔄 举一反三：AI 参照错题出 2 道同类新题（换情境换数字、考同一个知识点），做完计入统计。</p></div>`;
+  h+=`</div><div class="card"><p class="muted">已重考通过 ${doneN} 道。错题重考通过后会标记 ✅（原理：今天错 → 明天到期 → 重考做对划掉）。</p><p class="muted" style="font-size:12px;margin-top:4px">📷 拍照录入：拍下纸质错题 → AI 识别分析 → 核对后保存；🔄 举一反三：AI 参照错题出同类新题（换情境换数字、考同一个知识点），做完计入统计。</p></div>`;
   app.innerHTML=h;
 };
 /* —— v3.4 举一反三：参照错题用 AI 出同类题（参考小小刷题家 /api/questions/:id/similar 的策略）——
