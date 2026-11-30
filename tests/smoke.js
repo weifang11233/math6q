@@ -212,8 +212,8 @@ chk('页面源码零明文 Key（无 freellmapi / 无 DEFAULT_AI.key）',
 chk('页面源码不含网关内网地址', !html.includes('192.168.31.88:3201'));
 chk('推荐默认配置不含 key 字段且走同源代理', sandbox.DEFAULT_AI && !('key' in sandbox.DEFAULT_AI) && sandbox.DEFAULT_AI.endpoint === EP);
 chk('默认代理配置即可判分就绪（无需填 Key）', sandbox.isAIReady({ endpoint: EP, model: 'qwen2.5-vl-72b', key: '' }) === true);
-chk('AI 候选模型 20 个（含 12 个视觉模型，v3.6 扩容）',
-  sandbox.AI_MODELS.length === 20 && sandbox.AI_MODELS.filter(m => m.d.includes('👁')).length >= 10,
+chk('AI 候选模型 12 个（含 7 个实测视觉模型，v3.14 新 Key 筛选）',
+  sandbox.AI_MODELS.length === 12 && sandbox.AI_MODELS.filter(m => m.d.includes('👁')).length === 7,
   'n=' + sandbox.AI_MODELS.length + ' 视觉=' + sandbox.AI_MODELS.filter(m => m.d.includes('👁')).length);
 
 sandbox.lsRm('qd6_ai');
