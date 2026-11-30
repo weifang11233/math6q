@@ -23,6 +23,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn } = require('child_process');   // v3.15 模型池探测脚本调用
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8877;
 const DATA = process.env.QD6_DATA || path.join(__dirname, 'data');
@@ -47,6 +48,22 @@ const HC_ENDPOINT = process.env.QD6_HC_ENDPOINT || 'http://192.168.31.88:8766/ai
 const HC_POINTS = [8, 12, 17];             // 每天三个检测点（小时）
 const HC_PROBE_MS = 8000;                  // 单模型探测超时
 const HC_SLOT_MS = 60 * 1000;              // 定时器检查间隔
+
+/* ===== v3.15 三网关模型池（Model Pool）=====
+   每天 08:00 / 17:00 由外部定时任务（WorkBuddy automation）调用 refresh 端点，
+   服务端也可自触发兜底。探测脚本 scripts/model_pool.js 用三网关 Key（env 注入）实测筛选，
+   每组 5 个分组（≥10 组），写 data/model_groups.json + data/model_pool.log。 */
+const MP_FILE = path.join(DATA, 'model_groups.json');
+const MP_LOG = path.join(DATA, 'model_pool.log');
+/* 探测脚本路径：本地(server/../scripts) 与 容器(/app/scripts) 目录结构不同，自动探测候选 */
+const MP_SCRIPT_CANDIDATES = [
+  process.env.QD6_MP_SCRIPT,
+  path.join(__dirname, 'scripts', 'model_pool.js'),        // 容器内 /app/scripts/
+  path.join(__dirname, '..', 'scripts', 'model_pool.js'),  // 本地 math6q/scripts/
+].filter(Boolean);
+const MP_SCRIPT = MP_SCRIPT_CANDIDATES.find(f => { try { return fs.existsSync(f); } catch (e) { return false; } }) || MP_SCRIPT_CANDIDATES[0];
+const MP_POINTS = [8, 17];                 // 模型池刷新检测点
+const MP_MAXAGE = 30 * 60 * 1000;          // 分组结果新鲜度 30min（超时前端视为陈旧）
 
 /* 预置管理员（与前端一致；仅当用户表无此号时创建） */
 const ADMIN_PHONE = '13455656547';
@@ -965,6 +982,75 @@ function hcStartTimer() {
   setInterval(hcTick, HC_SLOT_MS);
 }
 
+/* ===== v3.15 模型池函数 ===== */
+function mpRead() {
+  try { const v = JSON.parse(fs.readFileSync(MP_FILE, 'utf8')); if (v && Array.isArray(v.groups)) return v; } catch (e) { }
+  return { ver: 1, ts: 0, groups: [], groupCount: 0, modelCount: 0, sufficient: false, gwStats: {} };
+}
+/* 前端上报一次失效切换：追加到 model_pool.log（公开端点，内容仅模型名/原因，非敏感） */
+function mpSwitch(rec) {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  const ts = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  const line = '[' + ts + '] SWITCH group=' + (rec.group == null ? '?' : rec.group + 1) +
+    ' model=' + String(rec.model || '?').slice(0, 60).replace(/[\r\n]/g, ' ') +
+    ' gw=' + String(rec.gw || '').slice(0, 10) + ' kind=' + String(rec.kind || '?').slice(0, 20) +
+    ' action=' + String(rec.action || '?').slice(0, 20) + '\n';
+  try { fs.mkdirSync(DATA, { recursive: true }); fs.appendFileSync(MP_LOG, line, 'utf8'); } catch (e) { }
+  return { ok: 1 };
+}
+/* 调用探测脚本刷新模型池：spawn 独立进程，env 透传三网关 Key，超时 8 分钟 */
+let MP_RUNNING = false;
+function mpRefresh() {
+  if (MP_RUNNING) return Promise.resolve({ ok: 0, err: '模型池刷新进行中', running: 1 });
+  if (!fs.existsSync(MP_SCRIPT)) return Promise.resolve({ ok: 0, err: '探测脚本不存在: ' + MP_SCRIPT });
+  MP_RUNNING = true;
+  return new Promise(resolve => {
+    const env = Object.assign({}, process.env);
+    // 若进程环境未注入 Key，尝试从 data/gateways.json 读取（部署时写入，不入库）
+    try {
+      const g = JSON.parse(fs.readFileSync(path.join(DATA, 'gateways.json'), 'utf8'));
+      if (g.a2a && g.a2a.key && !env.QD6_GW_A2A_KEY) env.QD6_GW_A2A_KEY = g.a2a.key;
+      if (g.fl && g.fl.key && !env.QD6_GW_FL_KEY) env.QD6_GW_FL_KEY = g.fl.key;
+      if (g.ofm && g.ofm.key && !env.QD6_GW_OFM_KEY) env.QD6_GW_OFM_KEY = g.ofm.key;
+    } catch (e) { }
+    env.QD6_DATA = DATA;
+    const child = spawn(process.execPath, [MP_SCRIPT, 'run'], { env, cwd: path.dirname(MP_SCRIPT) });
+    let out = '', err = '', done = false;
+    const timer = setTimeout(() => { if (!done) { done = true; child.kill(); resolve({ ok: 0, err: '探测超时(8min)', out: out.slice(-500) }); } }, 8 * 60 * 1000);
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.stderr.on('data', d => { err += d.toString(); });
+    child.on('close', code => {
+      if (done) return; done = true; clearTimeout(timer); MP_RUNNING = false;
+      if (code === 0) resolve({ ok: 1, report: mpRead(), out: out.trim().slice(-300) });
+      else resolve({ ok: 0, err: '脚本退出码 ' + code + ' ' + err.trim().slice(-300), out: out.trim().slice(-300) });
+    });
+  });
+}
+/* 定时器兜底：每天 8/17 到点且分组结果陈旧时自动刷新（外部 automation 为主，此为双保险） */
+function mpSlotTs(now) {
+  now = now || new Date();
+  const y = now.getFullYear(), mo = now.getMonth(), d = now.getDate();
+  let best = 0;
+  for (const h of MP_POINTS) {
+    const ts = new Date(y, mo, d, h, 0, 0, 0).getTime();
+    if (ts <= now.getTime() && ts > best) best = ts;
+  }
+  return best;
+}
+function mpTick() {
+  if (MP_RUNNING) return;
+  try {
+    const slot = mpSlotTs(), rep = mpRead();
+    // 到点后 90 分钟内、且报告时间戳早于本次 slot → 需要刷新
+    const stale = !rep.ts || rep.ts < slot;
+    if (stale && Date.now() - slot < 90 * 60 * 1000) {
+      console.log('[MP] 到点触发模型池刷新 slot=' + new Date(slot).toLocaleString());
+      mpRefresh().then(r => console.log('[MP] 刷新完成 ok=' + r.ok + ' 组数=' + ((r.report && r.report.groupCount) || 0)));
+    }
+  } catch (e) { console.error('[MP] 定时检查异常', e.message); }
+}
+function mpStartTimer() { mpTick(); setInterval(mpTick, HC_SLOT_MS); }
+
 /* ---------- 路由 ---------- */
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -976,6 +1062,18 @@ const server = http.createServer(async (req, res) => {
 
     /* 模型健康报告（公开只读，供前端所有设备读取；非敏感信息） */
     if (p === '/api/model-health' && req.method === 'GET') return send(res, 200, hcRead());
+
+    /* v3.15 三网关模型池分组报告（公开只读；仅模型名/网关/分组，非敏感） */
+    if (p === '/api/model-groups' && req.method === 'GET') {
+      const r = mpRead();
+      return send(res, 200, { ok: 1, groups: r.groups, groupCount: r.groupCount, modelCount: r.modelCount,
+        sufficient: r.sufficient, ts: r.ts, time: r.time, gwStats: r.gwStats, maxAge: MP_MAXAGE });
+    }
+    /* v3.15 前端上报一次失效切换（公开写；内容仅模型名/原因，写入 model_pool.log） */
+    if (p === '/api/model-switch' && req.method === 'POST') {
+      let rec = {}; try { rec = await readBody(req) || {}; } catch (e) { }
+      return send(res, 200, mpSwitch(rec));
+    }
 
     /* 全局开关读取（公开只读，非敏感）：前端据此决定是否展示自助注册入口。
        注意：仅返回一个布尔值，不含任何账号/数据；真正的写入只有管理员端点。 */
@@ -1042,6 +1140,13 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/settings' && req.method === 'POST') return send(res, 200, await adminSetSettings(await readBody(req)));
       /* 手动触发一次模型健康巡检（管理员可用；也是在 NAS 上验证链路的入口） */
       if (p === '/api/admin/model-health/run' && req.method === 'POST') return send(res, 200, await runHealthCheck(Date.now()));
+      /* v3.15 模型池：手动刷新（三网关实测+分组）/ 读切换日志 */
+      if (p === '/api/admin/model-pool/refresh' && req.method === 'POST') return send(res, 200, await mpRefresh());
+      if (p === '/api/admin/model-pool/log' && req.method === 'GET') {
+        let txt = ''; try { txt = fs.readFileSync(MP_LOG, 'utf8'); } catch (e) { }
+        const lines = txt.split('\n').filter(Boolean);
+        return send(res, 200, { ok: 1, lines: lines.slice(-200), total: lines.length });
+      }
       if (p === '/api/admin/report' && req.method === 'GET') {
         const q = url.searchParams;
         const fk = /^\d{4}-\d{2}-\d{2}$/.test(q.get('from') || '') ? q.get('from') : null;
@@ -1199,6 +1304,7 @@ SESS = loadSess();
 })();
 sessGC();
 hcStartTimer();   /* v1.2：启动服务端模型健康巡检定时器（页面关闭也照样定点跑） */
+mpStartTimer();   /* v3.15：启动三网关模型池刷新定时器（8/17 兜底，外部 automation 为主） */
 /* v4.0 启动即全量对账：补齐遗漏、修复陈旧、清理孤儿，保证管理员所见即最新 */
 mirrorRebuild().catch(e => console.error('启动镜像对账异常(忽略)', e.message));
 Promise.resolve(adminLogsRebuild()).catch(e => console.error('启动日志去重索引重建异常(忽略)', e.message));

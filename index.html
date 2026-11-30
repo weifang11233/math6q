@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>数学乐园 · 青岛版六三制（1-6年级12册）</title>
-<meta name="app-version" content="v3.14.0-models-1">
+<meta name="app-version" content="v3.15.0-modelpool-1">
 <style>
 :root{
   --bg:#F7F4EC; --card:#FFFFFF; --ink:#3A352B; --sub:#8A8474;
@@ -2215,11 +2215,13 @@ function classifyErr(e,resp,text){
     return (j&&j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)?'ok':'format';
   }catch(_){return 'format'}
 }
-function fetchOnce(cfg,model,body,ms){
+function fetchOnce(cfg,model,body,ms,ep){
   var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
   var timer=ctl?setTimeout(function(){ctl.abort()},ms):null;
   var b={};for(var k in body)b[k]=body[k];b.model=model;
-  return fetch(cfg.endpoint,{method:'POST',headers:aiHeaders(cfg),
+  /* v3.15：模型池项带 ep（对应网关反代路径），优先用它；否则用 cfg.endpoint */
+  var url=ep||cfg.endpoint;
+  return fetch(url,{method:'POST',headers:aiHeaders(cfg),
     body:JSON.stringify(b),signal:ctl?ctl.signal:undefined})
   .then(function(r){return r.text().then(function(t){return {r:r,t:t}})})
   .then(function(x){
@@ -2233,23 +2235,71 @@ function fetchOnce(cfg,model,body,ms){
   })
   .catch(function(e){if(timer)clearTimeout(timer);if(!e.kind)e.kind=classifyErr(e,null,null);throw e});
 }
+/* ===== v3.15 三网关模型池（Model Pool）=====
+   分组报告由服务端每天 8/17 探测生成（GET /api/model-groups），前端拉取后按组顺序使用：
+   同一组内某模型失效 → 切该组下一个；整组失效 → 切下一组；直至找到可用模型。
+   拉取失败或报告陈旧时降级到现有 FT chain（向后兼容）。 */
+var MODEL_GROUPS=null, MODEL_GROUPS_TS=0, MODEL_GROUPS_LOADING=null, MODEL_GROUPS_MAXAGE=30*60*1000;
+function fetchModelGroups(){
+  if(MODEL_GROUPS&&(Date.now()-MODEL_GROUPS_TS)<MODEL_GROUPS_MAXAGE)return Promise.resolve(MODEL_GROUPS);
+  if(MODEL_GROUPS_LOADING)return MODEL_GROUPS_LOADING;
+  MODEL_GROUPS_LOADING=(typeof fetch==='function'?fetch('/api/model-groups',{cache:'no-store'}):Promise.reject(new Error('no fetch')))
+    .then(function(r){return r.json()})
+    .then(function(j){
+      if(j&&j.ok&&Array.isArray(j.groups)&&j.groups.length){
+        MODEL_GROUPS=j.groups;MODEL_GROUPS_TS=Date.now();
+        if(j.maxAge)MODEL_GROUPS_MAXAGE=j.maxAge;
+        return MODEL_GROUPS;
+      }
+      return null;
+    })
+    .catch(function(){return null})
+    .then(function(g){MODEL_GROUPS_LOADING=null;return g});
+  return MODEL_GROUPS_LOADING;
+}
+/* 把分组展开为按组顺序的遍历序列：[{m,ep,v,g}]，g=组序号；组内顺序保留。
+   vision 模式只保留标记支持图片的模型（或没有视觉模型时整组跳过由后续逻辑处理）。 */
+function poolSequence(vision){
+  if(!MODEL_GROUPS||!MODEL_GROUPS.length)return null;
+  var seq=[],seen={};
+  for(var gi=0;gi<MODEL_GROUPS.length;gi++){
+    var g=MODEL_GROUPS[gi];var ms=(g&&g.models)||[];
+    if(vision)ms=ms.filter(function(x){return x.v});
+    for(var k=0;k<ms.length;k++){
+      var x=ms[k],m=x&&x.m;if(!m||seen[m])continue;seen[m]=1;
+      seq.push({m:m,ep:x.ep||'',v:x.v?1:0,g:gi});
+    }
+  }
+  return seq.length?seq:null;
+}
+/* 上报一次失效切换（fire-and-forget，失败静默） */
+function reportSwitch(rec){
+  try{
+    if(typeof fetch==='function')fetch('/api/model-switch',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(rec||{}),keepalive:true}).catch(function(){});
+  }catch(e){}
+}
 function aiRequest(body,opt,cfg){
   cfg=cfg||getAIcfg();opt=opt||{};
   var ft=getFT();
   if(!ft.on)return fetchOnce(cfg,cfg.model,body,opt.timeout||ft.timeoutText);
-  var chain=(ft.chain&&ft.chain.length?ft.chain:FT_DEFAULT.chain)
-    .filter(function(m){return !opt.vision||VISION_MODELS[m]});
-  if(!chain.length)chain=[(ft.chain&&ft.chain[0])||FT_DEFAULT.chain[0]];
-  if(ft.strategy==='roundrobin'&&chain.length>1){
-    var i=(AI_RR++)%chain.length;chain=chain.slice(i).concat(chain.slice(0,i));
-  }
   var timeout=opt.timeout||(opt.vision?ft.timeoutVision:ft.timeoutText);
   var budget=opt.budget||(opt.vision?ft.budgetVision:ft.budgetText);
   var end=Date.now()+budget,last=null;
   function nap(ms){return new Promise(function(r){setTimeout(r,ms)})}
-  function attempt(m,k){
+  /* 传统降级链（分组不可用时）：项仅含 m/ep:''/g:0 */
+  function legacySeq(){
+    var chain=(ft.chain&&ft.chain.length?ft.chain:FT_DEFAULT.chain)
+      .filter(function(m){return !opt.vision||VISION_MODELS[m]});
+    if(!chain.length)chain=[(ft.chain&&ft.chain[0])||FT_DEFAULT.chain[0]];
+    if(ft.strategy==='roundrobin'&&chain.length>1){
+      var i=(AI_RR++)%chain.length;chain=chain.slice(i).concat(chain.slice(0,i));
+    }
+    return chain.map(function(m){return {m:m,ep:'',g:0}});
+  }
+  function attempt(item,k){
     var per=Math.min(timeout,Math.max(1,end-Date.now()));
-    return fetchOnce(cfg,m,body,per)
+    return fetchOnce(cfg,item.m,body,per,item.ep)
     .then(function(txt){
       if(opt.check){try{opt.check(txt)}catch(ce){var fe=new Error(ce&&ce.message||'AI 内容格式异常');fe.kind='format';throw fe}}
       return txt;
@@ -2262,24 +2312,36 @@ function aiRequest(body,opt,cfg){
       var can=e.kind==='timeout'||e.kind==='network'||e.kind==='server'||e.kind==='rate_limit';
       if(can&&k<ft.retries&&Date.now()<end){
         var w=Math.min(ft.backoff*Math.pow(2,k),ft.backoffCap)*(0.7+Math.random()*0.6);
-        return nap(w).then(function(){return attempt(m,k+1)});
+        return nap(w).then(function(){return attempt(item,k+1)});
       }
       throw e;
     });
   }
-  function loop(i){
-    if(Date.now()>end){var te=new Error('AI 总预算超时');te.kind='timeout';return Promise.reject(te)}
-    while(i<chain.length&&!modelUsable(chain[i]))i++;
-    if(i>=chain.length)return Promise.reject(last||new Error('无可用模型'));
-    var m=chain[i];
-    return attempt(m,0).then(function(t){markOK(m);return t},function(e){
-      last=e;
-      if(e.kind==='auth')return Promise.reject(e);
-      markFail(m,ft.cooldown);
-      return loop(i+1);
-    });
+  /* v3.15：按组顺序遍历。组内失效→切下一个；整组失效→切下一组（上报日志区分两种） */
+  function runSeq(seq){
+    function loop(i){
+      if(Date.now()>end){var te=new Error('AI 总预算超时');te.kind='timeout';return Promise.reject(te)}
+      while(i<seq.length&&!modelUsable(seq[i].m))i++;
+      if(i>=seq.length)return Promise.reject(last||new Error('无可用模型'));
+      var item=seq[i],m=item.m;
+      return attempt(item,0).then(function(t){markOK(m);return t},function(e){
+        last=e;
+        if(e.kind==='auth')return Promise.reject(e);
+        markFail(m,ft.cooldown);
+        /* 上报失效切换：判断下一个可用项是组内还是跨组 */
+        var next=i+1;while(next<seq.length&&!modelUsable(seq[next].m))next++;
+        var action=(next<seq.length&&seq[next].g===item.g)?'next-in-group':'next-group';
+        reportSwitch({group:item.g,model:m,gw:item.ep?item.ep.split('/')[2]:'',kind:e.kind,action:action});
+        return loop(i+1);
+      });
+    }
+    return loop(0);
   }
-  return loop(0);
+  /* 优先模型池分组；拉取失败/无分组时用传统链（向后兼容） */
+  return fetchModelGroups().then(function(){
+    var seq=poolSequence(!!opt.vision);
+    return runSeq(seq||legacySeq());
+  });
 }
 /* ===== v3.7 定时健康巡检（HC）：每天 08:00 / 12:00 / 17:00 遍历候选链全部模型 =====
    设计：仅探测、不改写有效模型；无效模型直接置入现有 AI_HEALTH 熔断态，
