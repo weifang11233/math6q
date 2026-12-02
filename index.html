@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>数学乐园 · 青岛版六三制（1-6年级12册）</title>
-<meta name="app-version" content="v3.15.0-modelpool-1">
+<meta name="app-version" content="v3.15.1-similarfix-1">
 <style>
 :root{
   --bg:#F7F4EC; --card:#FFFFFF; --ink:#3A352B; --sub:#8A8474;
@@ -2588,10 +2588,55 @@ function testAI(){
   .catch(function(e){m.style.color='#C0392B';m.textContent='✕ 连接失败：'+e.message});
 }
 /* AI 判分请求（OpenAI 兼容接口） */
-/* v3.4 通用 LLM 调用（举一反三等新功能复用）：单轮 user 消息 → 返回原始文本 */
-function callLLMRaw(prompt,cfg){
-  return aiRequest({messages:[{role:'user',content:prompt}],temperature:0.8,max_tokens:1000},{},cfg)
+/* v3.15.1 通用 LLM 调用（举一反三/拍照变式复用）：单轮 user 消息 → 返回原始文本。
+   新增可选 check(txt)：校验返回内容；抛错会被 aiRequest 判为 format 并自动切换下一个模型，
+   避免"第一个模型返回非标准结构就固定报错"（此前 opt 写死 {} 导致无校验、不换模型）。 */
+function callLLMRaw(prompt,cfg,check){
+  var opt=check?{check:check}:{};
+  return aiRequest({messages:[{role:'user',content:prompt}],temperature:0.8,max_tokens:1200},opt,cfg)
   .then(function(txt){return {text:txt}});
+}
+/* v3.15.1 出题 JSON 健壮解析：兼容字段名别名(mcq/options、answer/ans)、markdown 代码块、
+   数组直接返回、questions/data/题目 等多种键名。返回归一化题目数组，失败返回 []。 */
+function parseGenQuestions(txt,max){
+  max=max||5;
+  var s=String(txt==null?'':txt);
+  if(!s)return [];
+  /* 依次尝试：整段、去 ```json 代码围栏、贪婪取 {...}、数组 [...] */
+  var cands=[s];
+  var fence=s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if(fence)cands.push(fence[1]);
+  var obj=s.match(/\{[\s\S]*\}/);if(obj)cands.push(obj[0]);
+  var arr=s.match(/\[[\s\S]*\]/);if(arr)cands.push(arr[0]);
+  var root=null;
+  for(var i=0;i<cands.length&&!root;i++){
+    try{var p=JSON.parse(cands[i].trim());if(p&&typeof p==='object')root=p}catch(e){}
+  }
+  if(!root)return [];
+  /* 定位题目数组：questions / data / items / 题目，或直接是数组 */
+  var list=null;
+  if(Array.isArray(root))list=root;
+  else{
+    var keys=['questions','data','items','list','题目','questionsList'];
+    for(var k=0;k<keys.length;k++){if(Array.isArray(root[keys[k]])){list=root[keys[k]];break}}
+  }
+  if(!list)return [];
+  var qs=[];
+  for(var j=0;j<list.length&&qs.length<max;j++){
+    var x=list[j];if(!x||typeof x!=='object')continue;
+    /* 题干别名：stem / question / q / 题干 / title */
+    var q=String(x.stem||x.question||x.q||x.题干||x.title||'').trim();
+    /* 答案别名：ans / answer / correct / 答案（支持数字/布尔） */
+    var av=x.ans!==undefined?x.ans:(x.answer!==undefined?x.answer:(x.correct!==undefined?x.correct:x.答案));
+    var ans=(typeof av==='boolean')?(av?'对':'错'):String(av==null?'':av).trim();
+    if(!q||!ans)continue;
+    /* 选项别名：ops / options / choices / 选项 */
+    var ov=x.ops||x.options||x.choices||x.选项;
+    var ops=Array.isArray(ov)&&ov.length>=2?ov.map(function(v){return String(v)}):null;
+    var exp=String(x.exp||x.explanation||x.解析||x.analysis||'').trim();
+    qs.push({q:q,ops:ops,ans:ans,exp:exp});
+  }
+  return qs;
 }
 function callLLM(q,user,cfg,photo){
   var prompt='你是小学数学老师，请判定学生的应用题作答是否正确。\n'
@@ -3032,11 +3077,12 @@ function generatePhotoVariants(){
     +'- 每题附一句 20 字以内的简要解析\n'
     +'只输出一行 JSON：{"questions":[{"stem":"题干","ops":["A","B","C"]或null,"ans":"答案","exp":"解析"}]}\n\n'
     +'【原题】'+a.stem+'\n【正确答案】'+a.correctAns+'\n【解题步骤】'+(a.steps||[]).join('；')+'\n【知识点】'+(a.knowledge||[]).join('、');
-  return callLLMRaw(prompt,getAIcfg()).then(function(r){
-    var m=String((r&&r.text)||'').match(/\{[\s\S]*\}/),o=m?JSON.parse(m[0]):null;
-    WRONG_VARIANTS=(o&&Array.isArray(o.questions)?o.questions:[]).slice(0,3).map(function(x){
-      return {stem:String(x.stem||'').trim(),ops:Array.isArray(x.ops)&&x.ops.length>=2?x.ops.map(String):null,
-        ans:String(x.ans||'').trim(),exp:String(x.exp||'').trim()};
+  /* v3.15.1：复用健壮解析 + check 触发换模型，避免拍照变式遇到非标准格式固定失败 */
+  return callLLMRaw(prompt,getAIcfg(),function(txt){
+    if(!parseGenQuestions(txt,3).length){var fe=new Error('变式题格式异常');fe.kind='format';throw fe}
+  }).then(function(r){
+    WRONG_VARIANTS=parseGenQuestions((r&&r.text)||'',3).map(function(x){
+      return {stem:x.q,ops:x.ops,ans:x.ans,exp:x.exp};
     }).filter(function(x){return x.stem&&x.ans});
     renderWrongVariants();
   }).catch(function(){WRONG_VARIANTS=[];renderWrongVariants()});
@@ -3121,28 +3167,30 @@ function similarFromWrong(i){
     +'- 若题干含分数，答案必须用最简分数或整数表示，禁止小数\n'
     +'只输出一行 JSON，不要解释。格式：{"questions":[{"stem":"题干","ops":["选项A","选项B","选项C"] 或 null,"ans":"正确答案","exp":"30字以内讲解"}]}\n\n'
     +'【原题】'+w.q+'\n【选项】'+(w.ops?JSON.stringify(w.ops):'无（填空/应用题）')+'\n【正确答案】'+w.ans+'\n【解析】'+(w.exp||'无');
-  callLLMRaw(prompt,getAIcfg()).then(function(r){
-    var txt=(r&&r.text)||'';
-    var m=txt.match(/\{[\s\S]*\}/);
-    var parsed=m?JSON.parse(m[0]):null;
-    var qs=(parsed&&Array.isArray(parsed.questions)?parsed.questions:[]).slice(0,5).map(function(x){
-      var ans=String(x.ans||'').trim();
+  /* v3.15.1：传 check 让"格式不对"在模型池层触发换模型重试，而非固定报错；
+     解析用 parseGenQuestions 兼容各家模型的字段别名/代码块等非标准返回。 */
+  var tryN=0;
+  callLLMRaw(prompt,getAIcfg(),function(txt){
+    tryN++;
+    if(!parseGenQuestions(txt,5).length){var fe=new Error('题目格式异常');fe.kind='format';throw fe}
+  }).then(function(r){
+    var qs=parseGenQuestions((r&&r.text)||'',5).map(function(x){
+      var ans=x.ans;
       /* v3.4.3 修复：比值答案（a:b）不走过程作答通道——该通道 extractFinal 不识别比值。
          标 app:0 + ratio:1 后走 checkAns 化简比判等，彻底绕开误判（如 10:8）。 */
       var isRatio=/^\d+\s*[:：]\s*\d+$/.test(ans);
-      return {q:String(x.stem||'').trim(),ops:Array.isArray(x.ops)&&x.ops.length>=2?x.ops.map(String):null,
-        ans:ans,exp:String(x.exp||'').trim(),unit:w.unit,kp:w.kp,ratio:isRatio?1:0,app:!Array.isArray(x.ops)&&!isRatio,source:'similar'};
+      return {q:x.q,ops:x.ops,ans:ans,exp:x.exp,unit:w.unit,kp:w.kp,ratio:isRatio?1:0,app:!x.ops&&!isRatio,source:'similar'};
     }).filter(function(x){return x.q&&x.ans});
-    if(!qs.length)throw new Error('AI 返回的题目格式不对，再试一次');
+    if(!qs.length)throw new Error('出题失败：AI 连续 '+tryN+' 次返回的内容都无法识别出题目，请稍后重试');
     SIM_Q=qs;
-    if(msg){msg.style.color='var(--green)';msg.textContent='✓ 出好了，开始做！'}
+    if(msg){msg.style.color='var(--green)';msg.textContent='✓ 出好了（'+qs.length+' 道）'}
     setTimeout(function(){
       QS={qs:SIM_Q,i:0,mode:'gen',ok:0,title:'举一反三 · 同类题',log:[]};
       SIM_Q=null;
       go('quiz');
     },500);
   }).catch(function(e){
-    if(msg){msg.style.color='var(--red)';msg.textContent='✕ '+e.message}
+    if(msg){msg.style.color='var(--red)';msg.textContent='✕ '+(e&&e.message||'出题失败，请重试')}
   });
 }
 function startWrongDue(){

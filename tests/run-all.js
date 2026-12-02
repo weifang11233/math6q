@@ -16,6 +16,8 @@ const SUITES = [
   ['全 12 册生成器自洽性体检', 'tests/v3/_audit_all_generators.js'],
   ['折扣题答案一致性专项', 'tests/v3/_verify_discount_bug.js'],
   ['四步法去重改善专项', 'tests/v3/_verify_redraw_gain.js'],
+  ['举一反三格式解析修复（v3.15.1）', 'tests/v3/_test_similar_fix.js'],
+  ['举一反三模型池切换端到端（坏格式换模型）', 'tests/v3/_e2e_similar_switch.js'],
 ];
 
 let failed = [];
