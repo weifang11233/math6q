@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>数学乐园 · 青岛版六三制（1-6年级12册）</title>
-<meta name="app-version" content="v3.15.1-similarfix-1">
+<meta name="app-version" content="v3.15.2-multidev-1">
 <style>
 :root{
   --bg:#F7F4EC; --card:#FFFFFF; --ink:#3A352B; --sub:#8A8474;
@@ -1129,11 +1129,13 @@ function renderAdminWrongTab(box,d){
         ${w.done?'<span class="tag" style="background:var(--green)">已清</span>':'<span class="tag" style="background:var(--red)">未清</span>'}
         ${w.proc?'<span class="tag" style="background:var(--blue)">应用题</span>':''}
         ${w.source==='photo'?'<span class="tag" style="background:var(--blue)">📷 拍照录入</span>':''}
+        ${w.dev?'<span class="tag" style="background:var(--purple,#8E44AD)">📱 '+(w.dev.name||'设备')+' · '+String(w.dev.id||'').slice(-6)+'</span>':''}
         <span class="muted" style="font-size:11.5px;margin-left:auto">${dtStr}${w.due?'｜到期 '+w.due:''}</span>
       </div>
       <b style="font-size:14px">${rich(w.q)}</b>
       <p class="muted" style="font-size:12.5px">孩子答：${rich(w.user)||'—'} ｜ 正确：${rich(w.ans)}</p>
       <p style="font-size:12.5px;color:var(--blue)">${rich(w.exp)}</p>
+      ${Array.isArray(w.variants)&&w.variants.length?'<p class="muted" style="font-size:12px">🔄 举一反三：'+w.variants.map(function(v){return wrongEsc(v.stem)+'（'+wrongEsc(v.ans)+'）'}).join('；')+'</p>':''}
       ${w.analysis?'<p class="muted" style="font-size:12px">❌ '+wrongEsc(w.analysis.wrongReason||'—')+' ｜ 📍 '+wrongEsc((w.analysis.knowledge||[]).join('、')||'—')+'</p>':''}
     </div>`;
   });
@@ -1356,9 +1358,24 @@ function mergeState(a,b){
       o.st[k].att=Math.max(o.st[k].att||0,x.st[k].att||0);
       o.st[k].cor=Math.max(o.st[k].cor||0,x.st[k].cor||0);
     });
-    var seen={},wa=x.wrong||[],wb=y.wrong||[];
-    wb.concat(wa).forEach(function(w){var k=(w&&w.id!==undefined?w.id+'_'+(w.seed||''):JSON.stringify(w));if(!seen[k]){seen[k]=1;o.wrong.push(w)}});
-    o.wrong=o.wrong.slice(-200);
+    /* v3.15.2 错题稳定键 + 状态合并：同一道题（内容一致）只在两端各存一份，
+       状态取"更完成"的一方（done 优先 → 时间戳新者优先），避免跨设备出现两条重复错题。 */
+    var seen={},wb=x.wrong||[],wa=y.wrong||[],pool=wb.concat(wa);
+    var byKey={},all=[];
+    pool.forEach(function(w){
+      if(!w)return;
+      var stable=w.id!==undefined?w.id+'_'+(w.seed||''):JSON.stringify([w.q,w.ops,w.ans,w.unit,w.kp,w.proc,w.source||'']);
+      if(!byKey[stable]){byKey[stable]={};}
+      if(!byKey[stable].picked){byKey[stable].picked=w;all.push(w)}
+      else{
+        var p=byKey[stable].picked,cur=w;
+        /* done 无条件优先；同状态时取时间戳更新的一方 */
+        var better=(p.done===cur.done)?((cur.ts||0)>(p.ts||0)):((!p.done)&&cur.done);
+        if(better){byKey[stable].picked=cur;
+          var ai=all.indexOf(p);if(ai>=0)all[ai]=cur;}
+      }
+    });
+    o.wrong=all.slice(-200);
     var dA=x.days||{},dB=y.days||{};
     Object.keys(dB).forEach(function(k){o.days[k]={att:(dB[k].att||0),cor:(dB[k].cor||0)}});
     Object.keys(dA).forEach(function(k){
@@ -1396,6 +1413,37 @@ function cloudMaybeMigrate(phone){
     if(!local||typeof local!=='object')return null;
     return cloudSaveState(phone,local).then(function(){console.info('本地存档已自动迁移上云',phone);return true});
   }).catch(function(e){console.warn('迁移检查失败(忽略)',e&&e.message)}).then(function(){CLOUD.migrating=false});
+}
+/* ═══════════════════════════════════════════════════════════
+   v3.15.2 多设备准实时下拉同步（错题本/学习数据跨设备即时可见）
+   - 每 30s + 切回前台时拉 /state；仅当服务端 rev 大于本地缓存时才合并
+   - 合并用 mergeState(S,remote)：远端较新 → 其错题状态（done 等）优先
+   - 合并后只更新 S 与本地缓存，不触发额外上云写；答题中/管理员面板不重渲染
+   ═══════════════════════════════════════════════════════════ */
+var _pullBusy=false;
+function cloudPullState(){
+  if(_pullBusy||!(CUR&&CUR.cloud&&CLOUD.on&&CLOUD.token))return Promise.resolve();
+  _pullBusy=true;
+  var ph=CUR.phone;
+  return cloudFetch('/state',{method:'GET'}).then(function(r){
+    _pullBusy=false;
+    if(!r||r.code!==200||!r.body||!r.body.ok)return;
+    var remoteRev=Number(r.body.rev)||0;
+    var localRev=Number(CLOUD.rev[ph])||0;
+    CLOUD.rev[ph]=Math.max(localRev,remoteRev);
+    if(remoteRev<=localRev||!r.body.data)return;   /* 无新数据 */
+    var merged=mergeState(S,r.body.data);          /* 第二参（远端）错题状态优先 */
+    S=merged;syncBookRefs();
+    try{lsSet(userKey(ph),JSON.stringify(S))}catch(e){}
+    renderCurrentViewOnSync();
+  }).catch(function(){_pullBusy=false;});
+}
+function renderCurrentViewOnSync(){
+  var v=(typeof window!=='undefined'&&window._curView)?window._curView:'';
+  if(!v||v==='quiz')return;                            /* 答题进行中不重渲染，避免打断 */
+  if(v==='admin'||v==='userAdmin')return;              /* 管理面板自带 30s 刷新 */
+  if(v==='wrong'&&typeof WRONG_ANALYSIS!=='undefined'&&WRONG_ANALYSIS)return; /* 拍照识别进行中 */
+  if(typeof VIEWS!=='undefined'&&VIEWS[v]){try{VIEWS[v]()}catch(e){}}
 }
 
 var QS=null;   /* 当前答题会话 */
@@ -1441,6 +1489,7 @@ function permGate(mod){
 
 function go(name,arg){
   if(window._autoTimer){clearInterval(window._autoTimer);window._autoTimer=null}
+  window._curView=name;   /* v3.15.2 记录当前视图，供下拉同步判断是否安全重渲染 */
   /* 管理员视图保护：普通用户不可达 */
   if((name==='admin'||name==='userAdmin')&&!isAdmin()){CUR=CUR;window.scrollTo(0,0);VIEWS.noPerm();return}
   /* v2.4.4 云端模式：封禁/权限以服务端为准，操作后重新拉取（「及时生效」） */
@@ -2718,7 +2767,8 @@ function finishAnswer(q,right,user,aiFeedback,optIdx){
     /* v3.4 举一反三生成的题（source:'similar'）不收错题本：避免 AI 出题→答错→AI 再出题的循环，也避免污染原生错题统计 */
     if(q.source!=='similar'){
       S.wrong.push({q:q.q,ops:q.ops||null,ans:q.ans,ratio:q.ratio||0,exp:q.exp,unit:q.unit,kp:q.kp,
-        proc:(q.app&&!q.ops)?1:0,user:user,ts:Date.now(),due:tomorrow(),done:false});
+        proc:(q.app&&!q.ops)?1:0,user:user,ts:Date.now(),due:tomorrow(),done:false,
+        dev:{id:deviceId(),name:deviceName()}});
     }
   }
   /* 错题重考模式：答对就把那道错题标记为已通过 */
@@ -3060,6 +3110,7 @@ function savePhotoWrong(){
     unit:matchWrongUnit(a.unit),unitLabel:String(a.unit||''),
     kp:(a.knowledge||[]).join('、'),book:(BOOK_DEF&&BOOK_DEF.id)||'',
     user:a.studentAns||'',ts:Date.now(),due:tomorrow(),done:false,source:'photo',
+    dev:{id:deviceId(),name:deviceName()},
     analysis:{wrongReason:a.wrongReason,steps:a.steps||[],knowledge:a.knowledge||[]},
     variants:WRONG_VARIANTS.slice(0,3)
   });
@@ -3750,6 +3801,23 @@ cloudProbe().then(function(){
     go('home');   /* 未登录或本地会话：重渲染以显示云端标识 */
   });
 });
+/* v3.15.2 多设备准实时下拉：云端会话下每 30s 拉一次远端存档，切回前台立即拉一次。
+   防御式绑定，兼容 DOM stub 测试环境（无 setInterval/visibilitychange 时不报错）。 */
+(function(){
+  try{
+    if(typeof setInterval==='function')setInterval(function(){try{cloudPullState()}catch(e){}},30000);
+  }catch(e){}
+  try{
+    if(typeof document!=='undefined'&&document.addEventListener){
+      document.addEventListener('visibilitychange',function(){
+        if(document.visibilityState==='visible'){try{cloudPullState()}catch(e){}}
+      });
+    }
+    if(typeof window!=='undefined'&&window.addEventListener){
+      window.addEventListener('focus',function(){try{cloudPullState()}catch(e){}});
+    }
+  }catch(e){}
+})();
 </script>
 </body>
 </html>

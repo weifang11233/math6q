@@ -18,6 +18,8 @@ const SUITES = [
   ['四步法去重改善专项', 'tests/v3/_verify_redraw_gain.js'],
   ['举一反三格式解析修复（v3.15.1）', 'tests/v3/_test_similar_fix.js'],
   ['举一反三模型池切换端到端（坏格式换模型）', 'tests/v3/_e2e_similar_switch.js'],
+  ['多设备错题本准实时同步（v3.15.2 前端合并/下拉）', 'tests/v3/_test_multidev_sync.js'],
+  ['多设备错题同步管理端点端到端（v3.15.2 dev/variants 透出）', 'tests/v3/_e2e_multidev_admin.js'],
 ];
 
 let failed = [];

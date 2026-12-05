@@ -1237,6 +1237,10 @@ const server = http.createServer(async (req, res) => {
               book: k, q: String(w.q || '').slice(0, 300), ops: w.ops || null, ans: String(w.ans || '').slice(0, 60),
               exp: String(w.exp || '').slice(0, 200), user: w.user ? String(w.user).slice(0, 60) : null,
               unit: w.unit, kp: w.kp, proc: !!w.proc, done: !!w.done,
+              /* v3.15.2 多设备：错题来源设备 + 拍照录入的举一反三变式题 */
+              dev: w.dev && w.dev.id ? { id: String(w.dev.id), name: String(w.dev.name || '') } : null,
+              source: w.source || null,
+              variants: Array.isArray(w.variants) ? w.variants.slice(0, 3).map(v => v && ({ stem: String(v.stem || '').slice(0, 300), ans: String(v.ans || '').slice(0, 60), exp: String(v.exp || '').slice(0, 200) })) : null,
               ts: w.ts || null, due: w.due || null,
             });
           });
