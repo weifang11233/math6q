@@ -48,6 +48,7 @@ body{font-family:"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg)
 .qstem{font-size:19px;font-weight:800;margin:14px 0;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:16px}
 .opt{display:block;width:100%;text-align:left;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:13px 16px;font-size:16.5px;font-weight:700;margin-bottom:10px;cursor:pointer}
 .opt:active{background:var(--greenL)}
+.opt.selected{border-color:var(--blue);background:var(--blueL);box-shadow:0 0 0 3px rgba(62,155,240,.15)}
 .opt.right{border-color:var(--green);background:var(--greenL)}
 .opt.wrong{border-color:var(--red);background:var(--redL)}
 input.ansin{width:100%;border:1.5px solid var(--line);border-radius:14px;padding:13px 16px;font-size:18px;font-weight:700;background:var(--card);color:var(--ink);outline:none}
@@ -2039,9 +2040,9 @@ VIEWS.quiz=function(){
   <div class="qstem">${rich(q.q)}</div>`;
   if(q.ops){
     q.ops.forEach(function(o,idx){
-      h+=`<button class="opt" id="opt${idx}" onclick="answer(${idx},'')">${rich(o)}</button>`;
+      h+=`<button class="opt" id="opt${idx}" onclick="selectOpt(${idx})">${rich(o)}</button>`;
     });
-    h+=`<input type="hidden" id="freeIn">`;
+    h+=`<input type="hidden" id="freeIn"><div style="margin-top:10px"><button class="btn" style="width:100%" id="submitBtn" onclick="submitChoice()" disabled>提交答案</button></div>`;
   }else if(q.app){
     /* 应用题：分步写过程（多行）或拍照上传手写过程，判分=本地数字提取 → AI 识别（含图片识别） */
     h+=`<p class="muted" style="font-size:13px">✍ 可以分步写计算过程（每步一行），最后一行写「答：…」。只写最终答案也可以。</p>
@@ -2060,6 +2061,7 @@ VIEWS.quiz=function(){
   <div id="nextWrap" style="margin-top:12px;display:none"><button class="btn blue" style="width:100%" id="nextBtn">下一题 →</button></div>`;
   app.innerHTML=h;
   window._answered=false;
+  window._selectedOpt=null;          /* 选择题：当前选中的选项索引 */
   /* v1.3 做题流水：记录本题开始时间，用于计算用时 */
   window._qStart=Date.now();
   /* v3.3.1：聚焦输入框并自动弹出键盘（手机上免点一次）；聚焦时显示键盘故障提示行 */
@@ -2072,6 +2074,18 @@ VIEWS.quiz=function(){
     }
   })();
 };
+function selectOpt(idx){
+  if(window._answered)return;
+  window._selectedOpt=idx;
+  var opts=document.querySelectorAll('.opt');
+  opts.forEach(function(el,i){el.classList.toggle('selected',i===idx)});
+  var btn=document.getElementById('submitBtn');
+  if(btn)btn.disabled=false;
+}
+function submitChoice(){
+  if(window._answered||window._selectedOpt===null)return;
+  answer(window._selectedOpt,'');
+}
 function answer(optIdx,free){
   if(window._answered)return;
   var q=QS.qs[QS.i],user;
