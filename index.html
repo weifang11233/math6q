@@ -3000,7 +3000,58 @@ function quizDone(){
 /* ===== v3.13 拍照上传错题：AI 识别 → 错因/答案/步骤/知识点 → 存错题本 → 变式题 =====
    设计：图片仅在内存压缩后随 vision 请求发给 /ai/ 网关，不落 localStorage、不进云同步，
    避免大 base64 撑爆存储；只把结构化识别结果写进 S.wrong（复用 save() 现有云端同步）。 */
-var WRONG_PHOTO_DATA=null, WRONG_ANALYSIS=null, WRONG_VARIANTS=[], WRONG_PHOTO_BUSY=false;
+/* ===== v3.17 融合课务账本：仅增强「拍照上传错题→识别分析→入库」链路 =====
+   取自课务账本：题干清洗、废题过滤、题型归类、答案规范化、原图自适应裁图。
+   数学乐园原有字段与闭环（错因/步骤/变式题/隔日重考/云同步）一律不动。 */
+var WRONG_PHOTO_DATA=null, WRONG_PHOTO_HIRES=null, WRONG_ANALYSIS=null, WRONG_VARIANTS=[], WRONG_PHOTO_BUSY=false;
+
+/* 轻量清洗：AI 已要求分数写 a/b、不用 LaTeX；这里兜底去残留命令与空白 */
+var WRONG_LATEX_SYM={times:'×',div:'÷',cdot:'·',pm:'±',mp:'∓',leq:'≤',leqslant:'≤',le:'≤',geq:'≥',
+  ge:'≥',neq:'≠',ne:'≠',approx:'≈',angle:'∠',triangle:'△',perp:'⊥',parallel:'∥',circ:'°',degree:'°',
+  pi:'π',alpha:'α',beta:'β',gamma:'γ',theta:'θ',to:'→',rightarrow:'→',leftarrow:'←'};
+function wrongCleanText(raw){
+  var s=String(raw==null?'':raw).replace(/\r\n?/g,'\n');
+  s=s.replace(/\\(times|div|cdot|pm|mp|leq|leqslant|le|geq|geqslant|ge|neq|ne|approx|angle|triangle|perp|parallel|circ|degree|pi|alpha|beta|gamma|theta|to|rightarrow|leftarrow)\b/g,
+    function(_,cmd){return WRONG_LATEX_SYM[cmd]||''});
+  return s.replace(/\\(?:,|;|:|!)/g,'').replace(/[ \t]{2,}/g,' ').trim();
+}
+/* 废题过滤（课务账本 isMalformedQuestionItem 移植） */
+function wrongIsMalformed(stem,ans){
+  var s=String(stem||'').trim(),a=String(ans||'').trim();
+  if(!s||s.length<3)return true;
+  if(/^```(?:json)?\b/i.test(s)||(s.charAt(0)==='{'&&/"sections"\s*:|"title"\s*:/.test(s)))return true;
+  if(/(?:原图|图片|画面|题干|题目|下方|右边)(?:不完整|被裁切|缺失|模糊|看不清|未显示)|无法确定(?:填空|连线|具体)?内容|无法补全答案|缺少(?:原图|配图|图形)无法/.test(a))return true;
+  return false;
+}
+/* 题型归类（课务账本 inferNormalizedQuestionType 移植，小学场景去掉 writing） */
+function wrongInferType(rawType,stem,options,ans){
+  var s=String(stem||'').trim(),a=String(ans||'').trim();
+  var hasOpts=Array.isArray(options)&&options.filter(Boolean).length>=2;
+  if(hasOpts)return (rawType==='multi'||/^[A-F]{2,}$/i.test(a))?'multi':'choice';
+  if(rawType==='judge'||/^[√×对错TF]$/i.test(a))return 'judge';
+  var blankSlot=/_{3,}|（\s*）|\(\s*\)/.test(s);
+  var fillPrompt=/(?:填一填|填名字|填序号|填数字|填在括号|在括号里填)/.test(s)&&!/（1）|\(1\)|求证|证明|计算下列|解方程/.test(s);
+  if(rawType==='blank'||((rawType==='solve'||!rawType)&&(blankSlot||fillPrompt)))return 'blank';
+  if(rawType==='choice'||rawType==='multi')return blankSlot?'blank':'solve';
+  return rawType||'solve';
+}
+/* 答案按题型规范化：选择题字母化去重排序，判断题统一√×为对/错 */
+function wrongNormAnswer(ans,type){
+  var a=String(ans||'').trim();
+  if(type==='choice'||type==='multi'){
+    if(/^[A-F\s,，、\/|]+$/i.test(a)){
+      var letters=a.toUpperCase().match(/[A-F]/g)||[];
+      var uniq=letters.filter(function(c,i){return letters.indexOf(c)===i}).sort();
+      return uniq.join('');
+    }
+    return a;
+  }
+  if(type==='judge'){
+    if(/^[√对是T]$/i.test(a))return '对';
+    if(/^[×错否F]$/i.test(a))return '错';
+  }
+  return a;
+}
 function wrongEsc(s){
   return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
@@ -3013,7 +3064,7 @@ function wrongPhotoRead(inp){
   if(!f)return;
   if(!/^image\//.test(f.type)){wrongPhotoStatus('✕ 请选择图片文件（JPG / PNG / HEIC）','var(--red)');return}
   if(f.size>15*1024*1024){wrongPhotoStatus('✕ 图片超过 15MB，请换一张或先压缩','var(--red)');return}
-  WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
+  WRONG_ANALYSIS=null;WRONG_VARIANTS=[];WRONG_PHOTO_HIRES=null;
   var ar=document.getElementById('wrongPhotoResult'),vb=document.getElementById('wrongVariants'),sb=document.getElementById('wrongPhotoSaveBar');
   if(ar)ar.innerHTML='';if(vb)vb.innerHTML='';if(sb)sb.innerHTML='';
   wrongPhotoStatus('📷 正在读取照片…');
@@ -3023,20 +3074,30 @@ function wrongPhotoRead(inp){
     wrongPhotoStatus('🖼 正在压缩图片…');
     var img=new Image();
     img.onerror=function(){
-      WRONG_PHOTO_DATA=rd.result;
+      WRONG_PHOTO_DATA=rd.result;WRONG_PHOTO_HIRES=rd.result;
       wrongPhotoPreview();
       wrongPhotoStatus('✓ 照片已就绪（原图模式），点「开始识别并分析」','var(--green)');
     };
     img.onload=function(){
       try{
-        var max=1280,w=img.width||max,h=img.height||max;
+        var W=img.naturalWidth||img.width||1600,H=img.naturalHeight||img.height||1600;
+        /* v3.17：识别图 1600px / q0.84（课务账本 compressImageFile 参数），手写小字识别率更高 */
+        var max=1600,w=W,h=H;
         if(w>max||h>max){var k=Math.min(max/w,max/h);w=Math.round(w*k);h=Math.round(h*k)}
         var c=document.createElement('canvas');c.width=w;c.height=h;
-        c.getContext('2d').drawImage(img,0,0,w,h);
-        WRONG_PHOTO_DATA=c.toDataURL('image/jpeg',0.78);
-      }catch(e){WRONG_PHOTO_DATA=rd.result}
+        var cx=c.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,w,h);cx.drawImage(img,0,0,w,h);
+        WRONG_PHOTO_DATA=c.toDataURL('image/jpeg',0.84);
+        /* v3.17：另存裁图用高清源——原图 ≤2000px 直接用原图，超大图才等比缩到 2000px（绝不放大） */
+        if(Math.max(W,H)<=2000){WRONG_PHOTO_HIRES=rd.result}
+        else{
+          var hk=2000/Math.max(W,H),hw=Math.round(W*hk),hh=Math.round(H*hk);
+          var hc=document.createElement('canvas');hc.width=hw;hc.height=hh;
+          var hcx=hc.getContext('2d');hcx.fillStyle='#fff';hcx.fillRect(0,0,hw,hh);hcx.drawImage(img,0,0,hw,hh);
+          WRONG_PHOTO_HIRES=hc.toDataURL('image/jpeg',0.9);
+        }
+      }catch(e){WRONG_PHOTO_DATA=rd.result;WRONG_PHOTO_HIRES=rd.result}
       wrongPhotoPreview();
-      wrongPhotoStatus('✓ 照片已就绪（约 '+Math.round(WRONG_PHOTO_DATA.length/1365)+' KB），点「开始识别并分析」','var(--green)');
+      wrongPhotoStatus('✓ 照片已就绪（识别图约 '+Math.round(WRONG_PHOTO_DATA.length/1365)+' KB），点「开始识别并分析」','var(--green)');
     };
     img.src=rd.result;
   };
@@ -3049,7 +3110,7 @@ function wrongPhotoPreview(){
   }
 }
 function wrongPhotoReset(){
-  WRONG_PHOTO_DATA=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];WRONG_PHOTO_BUSY=false;
+  WRONG_PHOTO_DATA=null;WRONG_PHOTO_HIRES=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];WRONG_PHOTO_BUSY=false;
   if(typeof VIEWS!=='undefined'&&VIEWS.wrong)VIEWS.wrong();
 }
 function analyzeWrongPhoto(){
@@ -3063,47 +3124,62 @@ function analyzeWrongPhoto(){
      便于裁出缩略图随题入库（重考/举一反三时能看到图）。max_tokens 提升到 2400，
      修此前图形题题干+描述过长导致 JSON 截断报错（实测 7 张里 3 张截断）。 */
   var prompt='你是小学数学老师。请仔细观察照片中的题目，以及学生写在旁边的作答（如果有），完成识别与分析。\n'
+    +'【质量红线·宁缺毋滥】题干必须完整、能独立作答；若题目被裁切、缺关键条件、图形缺失导致无法确定唯一答案，直接输出 {"fail":"题目不完整，请重新拍摄完整题目"}，不要勉强识别。\n'
     +'要求：\n'
     +'1. 准确转写题干文字；分数写成 a/b，不要用 LaTeX；\n'
     +'2. 照片里若有学生作答，原样转写到 studentAns；没有就填空字符串；\n'
     +'3. 独立解出正确答案，给出适合小学生看的分步解题步骤（2–5 步，每步一句话）；\n'
     +'4. 若学生答案错误，分析最可能的错误原因（如「混淆了周长和面积」）；无学生作答则写「未提供学生作答」；\n'
     +'5. 指出考查的知识点（1–3 个）；unit 填最贴近的教材单元名，认不出就填空字符串。\n'
-    +'6. 【图形】判断题目是否含几何图形/示意图/表格图：\n'
+    +'6. 题型 type 只能是这 5 种之一：choice（选择题，有 options）、multi（多选题，有 options）、judge（判断题）、blank（填空题，题干含 ____ 或括号留空）、solve（解答题）。题干含 "____" 或 "（ ）" 一律归为 blank，不得归为 solve；\n'
+    +'7. analysis 用 60 字内写出核心算式或推理关键步；answer 按题型规范：选择题答案字母化（如 A、B、C、D），多选题去重排序（如 AB、ACD）；\n'
+    +'8. 【图形】判断题目是否含几何图形/示意图/表格图：\n'
     +'   - hasFig 填 true 或 false；\n'
     +'   - 若 hasFig 为 true，figDesc 用文字完整描述图形（形状、标注的边长/半径/角度/字母/阴影区域分别是什么），让看不到图的人也能读懂题目；没有图形则 figDesc 填空字符串；\n'
-    +'   - figBox 填图形区在照片中的大致矩形范围，用比例表示 [x,y,w,h]，取值 0~1（x,y 是左上角比例，w,h 是宽高比例）；不确定就填 null。\n'
+    +'   - figBox 填图形区在照片中的矩形边界，用 0~1000 归一化坐标 [上,左,下,右]（即 ymin,xmin,ymax,xmax；左上角为 0，右下角为 1000），只框图形本身、不要框整页；不确定就填 null；\n'
+    +'9. pageNo：若照片上能看清页码则填数字，否则填 null。\n'
     +'只输出一行 JSON，不要解释、不要代码块：\n'
-    +'{"stem":"题干","options":["选项A","选项B","选项C"]或null,"studentAns":"学生答案或空","correctAns":"正确答案","wrongReason":"错误原因","steps":["步骤1","步骤2"],"knowledge":["知识点1"],"unit":"单元名或空","hasFig":true或false,"figDesc":"图形文字描述或空","figBox":[x,y,w,h]或null}';
+    +'{"type":"blank","stem":"题干","options":["选项A","选项B","选项C"]或null,"answer":"规范答案","studentAns":"学生答案或空","correctAns":"正确答案","analysis":"核心算式或关键步","wrongReason":"错误原因","steps":["步骤1","步骤2"],"knowledge":["知识点1"],"unit":"单元名或空","pageNo":3或null,"hasFig":true或false,"figDesc":"图形文字描述或空","figBox":[ymin,xmin,ymax,xmax]或null}';
   var msgContent=[{type:'text',text:prompt},{type:'image_url',image_url:{url:WRONG_PHOTO_DATA}}];
   return aiRequest({messages:[{role:'user',content:msgContent}],temperature:0,max_tokens:2400},
     {vision:true,check:function(txt){
       var m=String(txt).match(/\{[\s\S]*\}/);var o=m?JSON.parse(m[0]):null;
+      if(o&&o.fail)throw new Error(String(o.fail));            /* v3.17 残缺题：提示重拍，不产废题 */
       if(!o||!String(o.stem||'').trim()||!String(o.correctAns||'').trim())throw new Error('识别结果缺少题干或正确答案');
     }},getAIcfg())
   .then(function(txt){
     var m=String(txt).match(/\{[\s\S]*\}/);var o=JSON.parse(m[0]);
+    if(o&&o.fail)throw new Error(String(o.fail));
+    /* v3.17：题干/选项清洗 + 题型归类 + 答案规范（课务账本能力），原字段全部保留 */
+    var stem=wrongCleanText(o.stem);
+    var options=Array.isArray(o.options)&&o.options.length>=2?o.options.map(wrongCleanText):null;
+    var type=wrongInferType(o.type,stem,options,String(o.correctAns||''));
+    var answer=wrongNormAnswer(o.answer||o.correctAns,type);
     WRONG_ANALYSIS={
-      stem:String(o.stem||'').trim(),
-      options:Array.isArray(o.options)&&o.options.length>=2?o.options.map(String):null,
-      studentAns:String(o.studentAns||'').trim(),
-      correctAns:String(o.correctAns||'').trim(),
+      type:type,
+      stem:stem,
+      options:options,
+      studentAns:wrongCleanText(o.studentAns),
+      correctAns:answer,
+      analysis:wrongCleanText(o.analysis),
       wrongReason:String(o.wrongReason||'').trim(),
-      steps:Array.isArray(o.steps)?o.steps.map(String).slice(0,8):[],
+      steps:Array.isArray(o.steps)?o.steps.map(wrongCleanText).slice(0,8):[],
       knowledge:Array.isArray(o.knowledge)?o.knowledge.map(String).slice(0,5):[],
       unit:String(o.unit||'').trim(),
+      pageNo:(o.pageNo==null?null:(Number(o.pageNo)||null)),
       hasFig:o.hasFig===true||o.hasFig==='true',
       figDesc:String(o.figDesc||'').trim(),
-      figBox:normFigBox(o.figBox),
-      fig:null                                  /* 裁好的缩略图 dataURL，异步填入 */
+      figBox:wrongNormFigBox(o.figBox),
+      fig:null,                                 /* 自适应裁剪后的图 dataURL，异步填入 */
+      figAspect:null
     };
     WRONG_PHOTO_BUSY=false;if(btn)btn.disabled=false;
     wrongPhotoStatus('✓ 识别完成，请核对下方结果后保存','var(--green)');
     renderWrongAnalysis();
-    /* v3.16 图形题：裁出图形区缩略图（约 20–40KB），随题一起入库 */
+    /* v3.17 图形题：按高清源真实像素自适应裁剪（小图保原始像素，大图才等比限缩） */
     if(WRONG_ANALYSIS.hasFig){
-      makeFigThumb(WRONG_PHOTO_DATA,WRONG_ANALYSIS.figBox).then(function(t){
-        if(t&&WRONG_ANALYSIS){WRONG_ANALYSIS.fig=t;renderWrongAnalysis()}
+      makeFigThumb(WRONG_PHOTO_HIRES||WRONG_PHOTO_DATA,WRONG_ANALYSIS.figBox).then(function(t){
+        if(t&&WRONG_ANALYSIS){WRONG_ANALYSIS.fig=t.dataUrl;WRONG_ANALYSIS.figAspect=t.aspect;renderWrongAnalysis()}
       });
     }
     generatePhotoVariants();
@@ -3113,20 +3189,27 @@ function analyzeWrongPhoto(){
     wrongPhotoStatus('✕ 识别失败：'+(e&&e.message||'未知错误')+'。请重试，或换一张更清晰、光线更好的照片','var(--red)');
   });
 }
-/* v3.16 图形缩略图工具
-   normFigBox：把 AI 返回的 [x,y,w,h] 归一化到 0~1 并校验；非法/越界返回 null。
-   makeFigThumb：按比例裁出图形区 → 长边缩到 FIG_MAX(480) → JPEG q50，
-   实测单张约 15–35KB，200 道约 3.6MB，能长期留在错题本里且不撑爆存档。
-   figBox 为 null 时退化为整图缩放（保证图形题至少有图可看）。 */
-var FIG_MAX=480, FIG_Q=0.5;
-function normFigBox(b){
+/* v3.17 自适应图形裁剪（融合课务账本 cropFigureFromDataUrl）
+   wrongNormFigBox：AI 返回 [ymin,xmin,ymax,xmax] 0-1000 归一化 → 校验（兼容 0-1 小数），
+                    拒绝过小框（<24）与整页框（>965），非法返回 null。
+   makeFigThumb：按高清源真实像素裁剪，输出分辨率跟随原图——小图保持原始像素不放大不压缩，
+                 仅超大图等比限缩到 maxSide；JPEG q0.88，白底防黑边。
+   box 为 null 或裁剪失败时退化为整图缩放，保证图形题至少有图可看。
+   返回 {dataUrl, aspect, width, height}，旧调用若只读字符串请取 .dataUrl。 */
+var FIG_PAD=0.022, FIG_MAXSIDE=980, FIG_Q=0.88;
+function wrongNormFigBox(b){
   if(!Array.isArray(b)||b.length<4)return null;
   var v=b.map(Number);
   if(v.some(function(n){return !isFinite(n)}))return null;
-  var x=Math.max(0,Math.min(1,v[0])),y=Math.max(0,Math.min(1,v[1]));
-  var w=Math.max(0,Math.min(1-x,v[2])),h=Math.max(0,Math.min(1-y,v[3]));
-  if(w<0.08||h<0.08)return null;              /* 太小说明 AI 坐标不可信，退回整图 */
-  return [x,y,w,h];
+  var y1=v[0],x1=v[1],y2=v[2],x2=v[3];
+  if(Math.max(y1,x1,y2,x2)<=1.01){y1*=1000;x1*=1000;y2*=1000;x2*=1000}  /* 兼容 0-1 返回 */
+  var ymin=Math.max(0,Math.min(1000,Math.round(Math.min(y1,y2))));
+  var ymax=Math.max(0,Math.min(1000,Math.round(Math.max(y1,y2))));
+  var xmin=Math.max(0,Math.min(1000,Math.round(Math.min(x1,x2))));
+  var xmax=Math.max(0,Math.min(1000,Math.round(Math.max(x1,x2))));
+  if(ymax-ymin<24||xmax-xmin<24)return null;
+  if(ymax-ymin>965&&xmax-xmin>965)return null;      /* 整页框不可信 */
+  return [ymin,xmin,ymax,xmax];
 }
 function makeFigThumb(dataUrl,box){
   return new Promise(function(resolve){
@@ -3135,24 +3218,29 @@ function makeFigThumb(dataUrl,box){
     img.onerror=function(){resolve(null)};
     img.onload=function(){
       try{
-        var W=img.width||0,H=img.height||0;
-        if(!W||!H)return resolve(null);
-        var sx=0,sy=0,sw=W,sh=H;
+        var iw=img.naturalWidth||img.width,ih=img.naturalHeight||img.height;
+        if(!iw||!ih)return resolve(null);
+        var sx=0,sy=0,sw=iw,sh=ih;
         if(box){
-          sx=Math.round(box[0]*W);sy=Math.round(box[1]*H);
-          sw=Math.round(box[2]*W);sh=Math.round(box[3]*H);
-          /* 外扩 4% 留白，防止裁掉图形边缘标注 */
-          var pad=Math.round(Math.max(sw,sh)*0.04);
-          sx=Math.max(0,sx-pad);sy=Math.max(0,sy-pad);
-          sw=Math.min(W-sx,sw+pad*2);sh=Math.min(H-sy,sh+pad*2);
+          var ymin=box[0],xmin=box[1],ymax=box[2],xmax=box[3];
+          var rawW=((xmax-xmin)/1000)*iw,rawH=((ymax-ymin)/1000)*ih;
+          var padX=Math.max(6,Math.round(Math.max(rawW,iw*0.25)*FIG_PAD));
+          var padY=Math.max(6,Math.round(Math.max(rawH,ih*0.25)*FIG_PAD));
+          sx=Math.max(0,Math.floor((xmin/1000)*iw-padX));
+          sy=Math.max(0,Math.floor((ymin/1000)*ih-padY));
+          var ex=Math.min(iw,Math.ceil((xmax/1000)*iw+padX));
+          var ey=Math.min(ih,Math.ceil((ymax/1000)*ih+padY));
+          sw=ex-sx;sh=ey-sy;
+          if(sw<24||sh<24){sx=0;sy=0;sw=iw;sh=ih}   /* 裁不动就退化整图 */
         }
-        var scale=Math.min(1,FIG_MAX/Math.max(sw,sh));
-        var cw=Math.max(1,Math.round(sw*scale)),ch=Math.max(1,Math.round(sh*scale));
-        var c=document.createElement('canvas');c.width=cw;c.height=ch;
+        /* 关键：只在超大时缩小，小图保持原始像素 */
+        var scale=Math.min(1,FIG_MAXSIDE/Math.max(sw,sh));
+        var dw=Math.max(24,Math.round(sw*scale)),dh=Math.max(24,Math.round(sh*scale));
+        var c=document.createElement('canvas');c.width=dw;c.height=dh;
         var ctx=c.getContext('2d');
-        ctx.fillStyle='#fff';ctx.fillRect(0,0,cw,ch);   /* JPEG 无透明，先铺白底防黑边 */
-        ctx.drawImage(img,sx,sy,sw,sh,0,0,cw,ch);
-        resolve(c.toDataURL('image/jpeg',FIG_Q));
+        ctx.fillStyle='#fff';ctx.fillRect(0,0,dw,dh);   /* JPEG 无透明，先铺白底防黑边 */
+        ctx.drawImage(img,sx,sy,sw,sh,0,0,dw,dh);
+        resolve({dataUrl:c.toDataURL('image/jpeg',FIG_Q),aspect:dw/Math.max(1,dh),width:dw,height:dh});
       }catch(e){resolve(null)}
     };
     img.src=dataUrl;
@@ -3160,7 +3248,7 @@ function makeFigThumb(dataUrl,box){
 }
 /* 图片总量预算：错题本里的图（w.fig）累计超过预算时，从最老的一条开始清图（保留文字），
    保证 S.wrong 永远不会因图片撑爆 localStorage / 云端 5MB 上限。 */
-var FIG_BUDGET=3*1024*1024;   /* 3MB（base64 字符数近似） */
+var FIG_BUDGET=6*1024*1024;   /* v3.17：自适应裁剪后高清图更大，预算 3MB→6MB（base64 字符数近似） */
 function trimFigBudget(){
   if(!S||!Array.isArray(S.wrong))return;
   var total=0,i;
@@ -3209,23 +3297,32 @@ function matchWrongUnit(label){
 function savePhotoWrong(){
   if(!WRONG_ANALYSIS){wrongPhotoStatus('✕ 还没有识别结果，请先识别','var(--red)');return}
   var a=WRONG_ANALYSIS;
+  /* v3.17 废题过滤：题干残缺 / 答案为「无法确定…」直接拦截，提示重拍（课务账本宁缺毋滥） */
+  if(wrongIsMalformed(a.stem,a.correctAns)){
+    wrongPhotoStatus('✕ 识别结果残缺（题干不完整或答案无效），请重新拍摄完整题目','var(--red)');
+    return;
+  }
+  /* v3.17 来源标注：unitLabel 追加拍照来源与页码，字段结构不变 */
+  var label=String(a.unit||'');
+  label+=(a.pageNo?'·拍照·P'+a.pageNo:'·拍照');
   S.wrong.push({
     q:a.stem,ops:a.options,ans:a.correctAns,
     exp:(a.steps||[]).join('；')||a.wrongReason||'',
-    unit:matchWrongUnit(a.unit),unitLabel:String(a.unit||''),
+    unit:matchWrongUnit(a.unit),unitLabel:label,
     kp:(a.knowledge||[]).join('、'),book:(BOOK_DEF&&BOOK_DEF.id)||'',
     user:a.studentAns||'',ts:Date.now(),due:tomorrow(),done:false,source:'photo',
     dev:{id:deviceId(),name:deviceName()},
-    analysis:{wrongReason:a.wrongReason,steps:a.steps||[],knowledge:a.knowledge||[]},
+    /* 原字段全保留，仅在 analysis 内增补题型与核心解析（向后兼容） */
+    analysis:{wrongReason:a.wrongReason,steps:a.steps||[],knowledge:a.knowledge||[],qtype:a.type||'',core:a.analysis||''},
     variants:WRONG_VARIANTS.slice(0,3),
-    /* v3.16 图形随题入库：图形缩略图(dataURL) + 文字描述 + 是否需要看图作答 */
+    /* v3.17 自适应裁剪图随题入库：图(dataURL) + 文字描述 + 是否需要看图作答 */
     fig:a.fig||null,
     figDesc:a.figDesc||'',
     figNeed:a.hasFig?1:0
   });
   trimFigBudget();
   save();
-  WRONG_PHOTO_DATA=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
+  WRONG_PHOTO_DATA=null;WRONG_PHOTO_HIRES=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
   VIEWS.wrong();
 }
 function generatePhotoVariants(){
