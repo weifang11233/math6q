@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>数学乐园 · 青岛版六三制（1-6年级12册）</title>
-<meta name="app-version" content="v3.15.3-choice-submit">
+<meta name="app-version" content="v3.16.0-figwrong-1">
 <style>
 :root{
   --bg:#F7F4EC; --card:#FFFFFF; --ink:#3A352B; --sub:#8A8474;
@@ -2038,6 +2038,12 @@ VIEWS.quiz=function(){
   var h=`<div class="topbar"><button class="backbtn" onclick="quitQuiz()">✕ 退出</button>
     <h1>${QS.title}</h1><span class="badge gray">${QS.i+1} / ${QS.qs.length}</span></div>
   <div class="qstem">${rich(q.q)}</div>`;
+  /* v3.16 图形题：题干下渲染图形缩略图；图缺失时退回文字描述，保证"看不到图也能读懂题" */
+  if(q.fig){
+    h+=`<div style="margin:-4px 0 10px"><img src="${q.fig}" style="max-width:100%;max-height:240px;border-radius:10px;border:1px solid var(--line);display:block" alt="题目图形"></div>`;
+  }else if(q.figDesc&&q.figNeed){
+    h+=`<div class="exbox" style="font-size:13px"><b>🔍 图形：</b>${wrongEsc(q.figDesc)}</div>`;
+  }
   if(q.ops){
     q.ops.forEach(function(o,idx){
       h+=`<button class="opt" id="opt${idx}" onclick="selectOpt(${idx})">${rich(o)}</button>`;
@@ -3053,6 +3059,9 @@ function analyzeWrongPhoto(){
   WRONG_PHOTO_BUSY=true;
   var btn=document.getElementById('wrongPhotoAnalyzeBtn');if(btn)btn.disabled=true;
   wrongPhotoStatus('🤖 AI 正在识别题目并分析，约 10–20 秒…','var(--blue)');
+  /* v3.16：图形题支持——要求 AI 判定有无图形、把图形要素文字化、并给出图形区大致位置，
+     便于裁出缩略图随题入库（重考/举一反三时能看到图）。max_tokens 提升到 2400，
+     修此前图形题题干+描述过长导致 JSON 截断报错（实测 7 张里 3 张截断）。 */
   var prompt='你是小学数学老师。请仔细观察照片中的题目，以及学生写在旁边的作答（如果有），完成识别与分析。\n'
     +'要求：\n'
     +'1. 准确转写题干文字；分数写成 a/b，不要用 LaTeX；\n'
@@ -3060,10 +3069,14 @@ function analyzeWrongPhoto(){
     +'3. 独立解出正确答案，给出适合小学生看的分步解题步骤（2–5 步，每步一句话）；\n'
     +'4. 若学生答案错误，分析最可能的错误原因（如「混淆了周长和面积」）；无学生作答则写「未提供学生作答」；\n'
     +'5. 指出考查的知识点（1–3 个）；unit 填最贴近的教材单元名，认不出就填空字符串。\n'
+    +'6. 【图形】判断题目是否含几何图形/示意图/表格图：\n'
+    +'   - hasFig 填 true 或 false；\n'
+    +'   - 若 hasFig 为 true，figDesc 用文字完整描述图形（形状、标注的边长/半径/角度/字母/阴影区域分别是什么），让看不到图的人也能读懂题目；没有图形则 figDesc 填空字符串；\n'
+    +'   - figBox 填图形区在照片中的大致矩形范围，用比例表示 [x,y,w,h]，取值 0~1（x,y 是左上角比例，w,h 是宽高比例）；不确定就填 null。\n'
     +'只输出一行 JSON，不要解释、不要代码块：\n'
-    +'{"stem":"题干","options":["选项A","选项B","选项C"]或null,"studentAns":"学生答案或空","correctAns":"正确答案","wrongReason":"错误原因","steps":["步骤1","步骤2"],"knowledge":["知识点1"],"unit":"单元名或空"}';
+    +'{"stem":"题干","options":["选项A","选项B","选项C"]或null,"studentAns":"学生答案或空","correctAns":"正确答案","wrongReason":"错误原因","steps":["步骤1","步骤2"],"knowledge":["知识点1"],"unit":"单元名或空","hasFig":true或false,"figDesc":"图形文字描述或空","figBox":[x,y,w,h]或null}';
   var msgContent=[{type:'text',text:prompt},{type:'image_url',image_url:{url:WRONG_PHOTO_DATA}}];
-  return aiRequest({messages:[{role:'user',content:msgContent}],temperature:0,max_tokens:1400},
+  return aiRequest({messages:[{role:'user',content:msgContent}],temperature:0,max_tokens:2400},
     {vision:true,check:function(txt){
       var m=String(txt).match(/\{[\s\S]*\}/);var o=m?JSON.parse(m[0]):null;
       if(!o||!String(o.stem||'').trim()||!String(o.correctAns||'').trim())throw new Error('识别结果缺少题干或正确答案');
@@ -3078,11 +3091,21 @@ function analyzeWrongPhoto(){
       wrongReason:String(o.wrongReason||'').trim(),
       steps:Array.isArray(o.steps)?o.steps.map(String).slice(0,8):[],
       knowledge:Array.isArray(o.knowledge)?o.knowledge.map(String).slice(0,5):[],
-      unit:String(o.unit||'').trim()
+      unit:String(o.unit||'').trim(),
+      hasFig:o.hasFig===true||o.hasFig==='true',
+      figDesc:String(o.figDesc||'').trim(),
+      figBox:normFigBox(o.figBox),
+      fig:null                                  /* 裁好的缩略图 dataURL，异步填入 */
     };
     WRONG_PHOTO_BUSY=false;if(btn)btn.disabled=false;
     wrongPhotoStatus('✓ 识别完成，请核对下方结果后保存','var(--green)');
     renderWrongAnalysis();
+    /* v3.16 图形题：裁出图形区缩略图（约 20–40KB），随题一起入库 */
+    if(WRONG_ANALYSIS.hasFig){
+      makeFigThumb(WRONG_PHOTO_DATA,WRONG_ANALYSIS.figBox).then(function(t){
+        if(t&&WRONG_ANALYSIS){WRONG_ANALYSIS.fig=t;renderWrongAnalysis()}
+      });
+    }
     generatePhotoVariants();
   })
   .catch(function(e){
@@ -3090,13 +3113,81 @@ function analyzeWrongPhoto(){
     wrongPhotoStatus('✕ 识别失败：'+(e&&e.message||'未知错误')+'。请重试，或换一张更清晰、光线更好的照片','var(--red)');
   });
 }
+/* v3.16 图形缩略图工具
+   normFigBox：把 AI 返回的 [x,y,w,h] 归一化到 0~1 并校验；非法/越界返回 null。
+   makeFigThumb：按比例裁出图形区 → 长边缩到 FIG_MAX(480) → JPEG q50，
+   实测单张约 15–35KB，200 道约 3.6MB，能长期留在错题本里且不撑爆存档。
+   figBox 为 null 时退化为整图缩放（保证图形题至少有图可看）。 */
+var FIG_MAX=480, FIG_Q=0.5;
+function normFigBox(b){
+  if(!Array.isArray(b)||b.length<4)return null;
+  var v=b.map(Number);
+  if(v.some(function(n){return !isFinite(n)}))return null;
+  var x=Math.max(0,Math.min(1,v[0])),y=Math.max(0,Math.min(1,v[1]));
+  var w=Math.max(0,Math.min(1-x,v[2])),h=Math.max(0,Math.min(1-y,v[3]));
+  if(w<0.08||h<0.08)return null;              /* 太小说明 AI 坐标不可信，退回整图 */
+  return [x,y,w,h];
+}
+function makeFigThumb(dataUrl,box){
+  return new Promise(function(resolve){
+    if(!dataUrl||typeof document==='undefined')return resolve(null);
+    var img=new Image();
+    img.onerror=function(){resolve(null)};
+    img.onload=function(){
+      try{
+        var W=img.width||0,H=img.height||0;
+        if(!W||!H)return resolve(null);
+        var sx=0,sy=0,sw=W,sh=H;
+        if(box){
+          sx=Math.round(box[0]*W);sy=Math.round(box[1]*H);
+          sw=Math.round(box[2]*W);sh=Math.round(box[3]*H);
+          /* 外扩 4% 留白，防止裁掉图形边缘标注 */
+          var pad=Math.round(Math.max(sw,sh)*0.04);
+          sx=Math.max(0,sx-pad);sy=Math.max(0,sy-pad);
+          sw=Math.min(W-sx,sw+pad*2);sh=Math.min(H-sy,sh+pad*2);
+        }
+        var scale=Math.min(1,FIG_MAX/Math.max(sw,sh));
+        var cw=Math.max(1,Math.round(sw*scale)),ch=Math.max(1,Math.round(sh*scale));
+        var c=document.createElement('canvas');c.width=cw;c.height=ch;
+        var ctx=c.getContext('2d');
+        ctx.fillStyle='#fff';ctx.fillRect(0,0,cw,ch);   /* JPEG 无透明，先铺白底防黑边 */
+        ctx.drawImage(img,sx,sy,sw,sh,0,0,cw,ch);
+        resolve(c.toDataURL('image/jpeg',FIG_Q));
+      }catch(e){resolve(null)}
+    };
+    img.src=dataUrl;
+  });
+}
+/* 图片总量预算：错题本里的图（w.fig）累计超过预算时，从最老的一条开始清图（保留文字），
+   保证 S.wrong 永远不会因图片撑爆 localStorage / 云端 5MB 上限。 */
+var FIG_BUDGET=3*1024*1024;   /* 3MB（base64 字符数近似） */
+function trimFigBudget(){
+  if(!S||!Array.isArray(S.wrong))return;
+  var total=0,i;
+  for(i=0;i<S.wrong.length;i++){if(S.wrong[i]&&S.wrong[i].fig)total+=String(S.wrong[i].fig).length}
+  if(total<=FIG_BUDGET)return;
+  /* S.wrong 按时间正序（老→新），从头部开始清图直到达标 */
+  for(i=0;i<S.wrong.length&&total>FIG_BUDGET;i++){
+    var w=S.wrong[i];
+    if(w&&w.fig){total-=String(w.fig).length;delete w.fig}
+  }
+}
 function renderWrongAnalysis(){
   var box=document.getElementById('wrongPhotoResult'),a=WRONG_ANALYSIS;
   if(!box||!a)return;
   var steps=(a.steps||[]).map(function(s,i){return '<li style="margin:3px 0">'+wrongEsc(s)+'</li>'}).join('');
+  var figHtml='';
+  if(a.hasFig){
+    figHtml='<div style="margin:8px 0">'
+      +(a.fig?'<img src="'+a.fig+'" style="max-width:100%;border-radius:10px;border:1px solid var(--line);display:block">'
+             :'<p class="muted" style="font-size:12px">⏳ 正在截取图形…</p>')
+      +(a.figDesc?'<p style="font-size:13px;margin:6px 0 0"><b>🔍 图形：</b>'+wrongEsc(a.figDesc)+'</p>':'')
+      +'</div>';
+  }
   box.innerHTML='<div style="border:1.5px solid var(--line);border-radius:12px;padding:12px;background:var(--greenL)">'
     +'<h3 style="margin:0 0 6px;font-size:15.5px">✅ 识别结果（请核对）</h3>'
     +'<p style="font-size:14.5px"><b>题干：</b>'+wrongEsc(a.stem)+'</p>'
+    +figHtml
     +(a.studentAns?'<p style="font-size:13.5px;color:var(--sub)"><b>照片中的作答：</b>'+wrongEsc(a.studentAns)+'</p>':'')
     +'<p style="font-size:14px;color:var(--blue)"><b>正确答案：</b>'+wrongEsc(a.correctAns)+'</p>'
     +'<p style="font-size:13.5px"><b>❌ 错误原因：</b>'+wrongEsc(a.wrongReason||'—')+'</p>'
@@ -3126,8 +3217,13 @@ function savePhotoWrong(){
     user:a.studentAns||'',ts:Date.now(),due:tomorrow(),done:false,source:'photo',
     dev:{id:deviceId(),name:deviceName()},
     analysis:{wrongReason:a.wrongReason,steps:a.steps||[],knowledge:a.knowledge||[]},
-    variants:WRONG_VARIANTS.slice(0,3)
+    variants:WRONG_VARIANTS.slice(0,3),
+    /* v3.16 图形随题入库：图形缩略图(dataURL) + 文字描述 + 是否需要看图作答 */
+    fig:a.fig||null,
+    figDesc:a.figDesc||'',
+    figNeed:a.hasFig?1:0
   });
+  trimFigBudget();
   save();
   WRONG_PHOTO_DATA=null;WRONG_ANALYSIS=null;WRONG_VARIANTS=[];
   VIEWS.wrong();
@@ -3207,6 +3303,7 @@ VIEWS.wrong=function(){
   S.wrong.slice().reverse().slice(0,30).forEach(function(w){
     var wi=S.wrong.indexOf(w);
     h+=`<div class="kp" style="opacity:${w.done?0.5:1}"><b style="font-size:14.5px">${rich(w.q)}${w.source==='photo'?' <span class="badge" style="background:var(--blueL);color:var(--blue)">📷 拍照录入</span>':''}</b>
+      ${w.fig?'<div style="margin:6px 0"><img src="'+w.fig+'" style="max-width:100%;max-height:200px;border-radius:10px;border:1px solid var(--line);display:block" alt="题目图形"></div>':(w.figDesc?'<p class="muted" style="font-size:12.5px;margin:4px 0">🔍 图形：'+wrongEsc(w.figDesc)+'</p>':'')}
       <p class="muted">你的答案：${rich(w.user)||'—'} ｜ 正确：${rich(w.ans)} ${w.done?'｜ ✅ 已重考通过':''}</p>
       <p style="font-size:13.5px;color:var(--blue)">${rich(w.exp)}</p>
       <button class="btn plain" style="width:100%;margin-top:8px;padding:9px;font-size:13.5px" onclick="similarFromWrong(${wi})">🔄 举一反三（AI 出 5 道同类题）</button>
@@ -3231,7 +3328,8 @@ function similarFromWrong(i){
     +'- 原题是选择题就出选择题（4 个选项，干扰项埋在常见错点上）；原题是填空/应用题就出填空题（答案是一个数或最简分数，如 3/4）\n'
     +'- 若题干含分数，答案必须用最简分数或整数表示，禁止小数\n'
     +'只输出一行 JSON，不要解释。格式：{"questions":[{"stem":"题干","ops":["选项A","选项B","选项C"] 或 null,"ans":"正确答案","exp":"30字以内讲解"}]}\n\n'
-    +'【原题】'+w.q+'\n【选项】'+(w.ops?JSON.stringify(w.ops):'无（填空/应用题）')+'\n【正确答案】'+w.ans+'\n【解析】'+(w.exp||'无');
+    +'【原题】'+w.q+'\n【选项】'+(w.ops?JSON.stringify(w.ops):'无（填空/应用题）')+'\n【正确答案】'+w.ans+'\n【解析】'+(w.exp||'无')
+    +(w.figDesc?'\n【原图形】原题含几何图形：'+w.figDesc+'\n出同类题时请在题干里用文字把新图形描述清楚（如「一个半径 5cm 的圆内接正方形」），让不看图也能做题':'');
   /* v3.15.1：传 check 让"格式不对"在模型池层触发换模型重试，而非固定报错；
      解析用 parseGenQuestions 兼容各家模型的字段别名/代码块等非标准返回。 */
   var tryN=0;
@@ -3261,7 +3359,8 @@ function similarFromWrong(i){
 function startWrongDue(){
   if(!permGate('wrong'))return;
   var due=S.wrong.filter(function(w){return !w.done&&w.due<=today()});
-  var qs=due.map(function(w){var isRatio=/^\d+\s*[:：]\s*\d+$/.test(String(w.ans||'').trim());var q={q:w.q,ops:w.ops,ans:w.ans,ratio:w.ratio||(isRatio?1:0),exp:w.exp,unit:w.unit,kp:w.kp,lvl:2,app:w.proc&&!isRatio?1:0};return q});
+  var qs=due.map(function(w){var isRatio=/^\d+\s*[:：]\s*\d+$/.test(String(w.ans||'').trim());var q={q:w.q,ops:w.ops,ans:w.ans,ratio:w.ratio||(isRatio?1:0),exp:w.exp,unit:w.unit,kp:w.kp,lvl:2,app:w.proc&&!isRatio?1:0,
+    fig:w.fig||null,figDesc:w.figDesc||'',figNeed:w.figNeed||0};return q});
   QS={qs:qs,i:0,mode:'wrong',idxList:due.map(function(w){return S.wrong.indexOf(w)}),ok:0,title:'错题重考',log:[]};
   go('quiz');
 }

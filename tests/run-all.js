@@ -20,6 +20,8 @@ const SUITES = [
   ['举一反三模型池切换端到端（坏格式换模型）', 'tests/v3/_e2e_similar_switch.js'],
   ['多设备错题本准实时同步（v3.15.2 前端合并/下拉）', 'tests/v3/_test_multidev_sync.js'],
   ['多设备错题同步管理端点端到端（v3.15.2 dev/variants 透出）', 'tests/v3/_e2e_multidev_admin.js'],
+  ['图形题错题导入专项（v3.16 归一化/裁切/预算）', 'tests/v3/_test_fig_wrong.js'],
+  ['图形裁切真执行端到端（v3.16 mock canvas 数学验证）', 'tests/v3/_test_fig_thumb.js'],
 ];
 
 let failed = [];
